@@ -307,6 +307,7 @@ struct TxShared {
     capacity: usize,
     space: Condvar,
     ready: Condvar,
+    ready_wakers: WakerSet,
     space_wakers: WakerSet,
 }
 
@@ -326,6 +327,7 @@ impl TxQueue {
                 capacity,
                 space: Condvar::new(),
                 ready: Condvar::new(),
+                ready_wakers: WakerSet::default(),
                 space_wakers: WakerSet::default(),
             }),
         }
@@ -342,6 +344,8 @@ impl TxQueue {
         }
         queue.push_back(*frame);
         self.shared.ready.notify_one();
+        drop(queue);
+        self.shared.ready_wakers.wake_all();
     }
 
     /// Enqueue without blocking. Returns `false` if the queue is full.
@@ -352,6 +356,8 @@ impl TxQueue {
         }
         queue.push_back(*frame);
         self.shared.ready.notify_one();
+        drop(queue);
+        self.shared.ready_wakers.wake_all();
         true
     }
 
@@ -377,6 +383,27 @@ impl TxQueue {
                 Poll::Ready(())
             } else {
                 Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Pump side: wait for the next frame to transmit without polling.
+    ///
+    /// Waker-backed counterpart of [`try_pop`](Self::try_pop) for async pumps:
+    /// `send`/`try_send`/`send_async` wake waiting tasks. Multiple pumps may
+    /// wait; each frame goes to exactly one of them.
+    pub async fn recv_async(&self) -> CanFrame {
+        core::future::poll_fn(|cx| {
+            if let Some(frame) = self.try_pop() {
+                return Poll::Ready(frame);
+            }
+            self.shared.ready_wakers.register(cx.waker());
+            // Re-check: a frame queued between try_pop and register would
+            // otherwise be missed (its wake_all ran before we registered).
+            match self.try_pop() {
+                Some(frame) => Poll::Ready(frame),
+                None => Poll::Pending,
             }
         })
         .await
@@ -756,6 +783,38 @@ mod tests {
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
         assert!(fut.as_mut().poll(&mut cx).is_ready());
         assert_eq!(tx.try_pop().unwrap().raw_id(), 2);
+    }
+
+    #[test]
+    fn tx_recv_async_suspends_when_empty_and_wakes_on_send() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::Context;
+
+        let tx = TxQueue::new(2);
+        let (counter, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(tx.recv_async());
+
+        // Empty: Pending, and no self-wake while idle.
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        // A producer queues a frame → the pump is woken and receives it.
+        assert!(tx.try_send(&frame(7)));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(f) => assert_eq!(f.raw_id(), 7),
+            Poll::Pending => panic!("frame not received"),
+        }
+        assert!(tx.is_empty());
+
+        // Blocking send wakes as well; an already queued frame is ready at once.
+        let mut fut = pin!(tx.recv_async());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        tx.send(&frame(8));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(f) if f.raw_id() == 8));
     }
 
     #[test]
