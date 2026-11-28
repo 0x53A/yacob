@@ -724,7 +724,9 @@ impl SdoServer {
             2 => {
                 // Sub-block ACK from client (cs=2, block upload response)
                 match &mut self.transfer {
-                    Some(TransferState::BlockUpload(state)) if state.seqno == 0 => {
+                    Some(TransferState::BlockUpload(state))
+                        if state.seqno == 0 && state.last_seqno != 0 =>
+                    {
                         let ackseq = request[1];
                         let new_blksize = request[2];
                         if !(1..=MAX_BLKSIZE).contains(&new_blksize) {
@@ -753,13 +755,9 @@ impl SdoServer {
                         state.blksize = new_blksize;
                         state.last_activity_us = now_us;
 
-                        if state.offset >= state.total_len {
+                        if ackseq == state.last_seqno && state.offset == state.total_len {
                             // All data sent — send end block upload
-                            let n_unused = if state.total_len % 7 == 0 {
-                                0
-                            } else {
-                                7 - (state.total_len % 7)
-                            };
+                            let n_unused = state.total_len.div_ceil(7).max(1) * 7 - state.total_len;
                             let crc = state.crc;
                             // SCS=6, sc=1 (end), n in bits 2-4
                             *response = [0; 8];
@@ -1775,6 +1773,29 @@ mod tests {
             u16::from_le_bytes([resp[1], resp[2]]),
             crc16_ccitt_update(0, &od.long_data)
         );
+    }
+
+    #[test]
+    fn empty_block_upload_retransmits_until_acknowledged_and_reports_no_data() {
+        let mut server = SdoServer::new();
+        let mut od = TestOd::new();
+        let mut response = [0; 8];
+        let mut events: Deque<OdEvent, 1> = Deque::new();
+        let mut request = |server: &mut SdoServer, bytes, now| {
+            let result = server.process(
+                &bytes, &mut od, &mut response, &mut events, NmtState::Operational, now,
+            );
+            result.map(|()| response)
+        };
+
+        let init = request(&mut server, [0xA4, 2, 0x20, 0, 1, 0, 0, 0], 0).unwrap();
+        assert_eq!(&init[4..], &[0; 4]);
+        assert_eq!(request(&mut server, [0xA3, 0, 0, 0, 0, 0, 0, 0], 1), Err(()));
+        assert_eq!(server.poll_block_upload(2).unwrap(), [0x81, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(request(&mut server, [0xA2, 0, 1, 0, 0, 0, 0, 0], 3), Err(()));
+        assert_eq!(server.poll_block_upload(4).unwrap(), [0x81, 0, 0, 0, 0, 0, 0, 0]);
+        let end = request(&mut server, [0xA2, 1, 1, 0, 0, 0, 0, 0], 5).unwrap();
+        assert_eq!(end, [0xDD, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

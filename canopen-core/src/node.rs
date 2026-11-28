@@ -601,6 +601,7 @@ impl<
             crate::sync::is_valid_sync_counter_overflow(overflow),
             "OD 0x1019 contains an invalid SYNC counter overflow value ({overflow})"
         );
+        self.sync.set_counter_overflow(overflow);
         self.sync_producer
             .configure(if produce { cob_id } else { 0 }, period_us, overflow);
     }
@@ -646,6 +647,13 @@ impl<
     /// The `Option` mirrors [`SyncConsumer::cob_id`](crate::sync::SyncConsumer::cob_id).
     pub fn sync_cob_id(&self) -> Option<u16> {
         self.sync.cob_id()
+    }
+
+    /// Number of frames discarded for an unexpected payload length on the
+    /// configured SYNC COB-ID (the CiA 301 EMCY 0x8240 condition).
+    /// The counter saturates and survives NMT resets.
+    pub fn sync_length_errors(&self) -> u32 {
+        self.sync.length_errors()
     }
 
     /// SYNC production period in µs (OD 0x1006), or 0 when this node is not
@@ -1187,8 +1195,8 @@ impl<
                 }
 
                 // Read mapping count, then mapping entries
-                config.mappings.clear();
                 if self.od.read(map_idx, 0, &mut buf4).is_ok() {
+                    config.mappings.clear();
                     let count = buf4[0].min(PDO_MAX_MAPPINGS as u8);
                     for sub in 1..=count {
                         if self.od.read(map_idx, sub, &mut buf4).is_ok() {
@@ -1219,8 +1227,8 @@ impl<
                     config.deadline_ms = u16::from_le_bytes(buf2);
                 }
 
-                config.mappings.clear();
                 if self.od.read(map_idx, 0, &mut buf4).is_ok() {
+                    config.mappings.clear();
                     let count = buf4[0].min(PDO_MAX_MAPPINGS as u8);
                     for sub in 1..=count {
                         if self.od.read(map_idx, sub, &mut buf4).is_ok() {
@@ -1466,7 +1474,7 @@ impl<
         // SYNC, on the OD 0x1005 COB-ID — configurable, so it cannot be left
         // to the pre-defined-connection-set parse below. The COB-ID is
         // node-owned: a frame on it is never offered to another service, even
-        // when it is malformed (DLC > 1) and `process` rejects it.
+        // when it is malformed and `process` rejects it.
         if self.sync.cob_id() == Some(frame.raw_id()) {
             if self.sync.process(frame).is_some() {
                 self.handle_sync(transport, now);
@@ -3556,6 +3564,19 @@ mod tests {
     }
 
     #[test]
+    fn reset_keeps_pdo_mappings_when_the_od_has_no_mapping_records() {
+        let (mut node, mut transport) = make_event_node();
+        let pdo = PdoNumber::of::<1>();
+        let tpdo_mapping_count = node.tpdo_engine().config(pdo).unwrap().mappings.len();
+        let rpdo_mapping_count = node.rpdo_engine().config(pdo).unwrap().mappings.len();
+        assert!(tpdo_mapping_count > 0 && rpdo_mapping_count > 0);
+        node.request_reset(ResetType::Communication);
+        node.process(&mut transport, &TestClock(1000));
+        assert_eq!(node.tpdo_engine().config(pdo).unwrap().mappings.len(), tpdo_mapping_count);
+        assert_eq!(node.rpdo_engine().config(pdo).unwrap().mappings.len(), rpdo_mapping_count);
+    }
+
+    #[test]
     fn sync_tpdo_samples_after_the_rpdo_commit() {
         // A TPDO mapping the same entry an RPDO writes must report the
         // post-SYNC value: buffered setpoints commit before TPDOs sample.
@@ -3775,6 +3796,49 @@ mod tests {
 
         let (node, _) = make_sync_node(sync_od(0x123, 0, 0));
         assert_eq!(node.sync_cob_id(), Some(0x123));
+    }
+
+    #[test]
+    fn sync_consumer_obeys_counter_configuration() {
+        let uncounted: &[&[u8]] = &[&[]];
+        let counted: &[&[u8]] = &[&[0], &[3], &[4], &[255]];
+        for (overflow, valid, invalid) in [
+            (0, uncounted, [&[1][..], &[0, 0][..]]),
+            (3, counted, [&[][..], &[0, 0][..]]),
+        ] {
+            let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, overflow));
+            for payload in invalid {
+                transport
+                    .store_received(CanFrame::new(0x080, payload).unwrap())
+                    .unwrap();
+                node.process(&mut transport, &TestClock(1000));
+                assert!(!node.sync_window.allows_transmit(1000));
+            }
+            assert_eq!(node.sync_length_errors(), 2);
+            for payload in valid {
+                node.sync_window.reset();
+                transport
+                    .store_received(CanFrame::new(0x080, payload).unwrap())
+                    .unwrap();
+                node.process(&mut transport, &TestClock(1000));
+                assert!(node.sync_window.allows_transmit(1000), "payload {payload:?}");
+                assert_eq!(node.sync_length_errors(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_length_errors_count_only_the_configured_id_and_survive_reset() {
+        let (mut node, mut transport) = make_event_node();
+        for (id, expected) in [(0x081, 0), (0x080, 1)] {
+            transport
+                .store_received(CanFrame::new(id, &[1]).unwrap())
+                .unwrap();
+            node.process(&mut transport, &TestClock(1000));
+            assert_eq!(node.sync_length_errors(), expected);
+        }
+        node.request_reset(ResetType::Communication);
+        assert_eq!(node.sync_length_errors(), 1);
     }
 
     #[test]

@@ -26,7 +26,7 @@ Flags mirror `candump` semantics for the subset implemented:
   absolute-with-date
 - `-i` — data bytes as binary (bits) instead of hex
 - `-a` — append an ASCII rendering of the data bytes
-- `-n <COUNT>` — terminate after COUNT frames
+- `-n <COUNT>` — terminate after COUNT frames. Zero exits before connecting.
 - `--filter <id:mask,...>` — receive filter (socketCAN semantics)
 - `--jsonl` — one JSON object per frame instead of candump text (mutually
   exclusive with `-t`/`-i`/`-a`)

@@ -120,9 +120,9 @@ Big gaps not fully captured by the current known-issues list:
 | Extended PDO count >4 | Yes | Interop tests cover PDO5. |
 | RTR PDO transmission types 252/253 | No | Rejected by the DSL, EDS import and generated SDO writes (no RTR frame support). |
 | MPDO | No | Not implemented. |
-| SYNC consumer dispatch | Yes | Matched by the 0x1005 COB-ID before the pre-defined-set parse, so a relocated SYNC works; DLC > 1 rejected as malformed. |
+| SYNC consumer dispatch | Yes | Matched by the 0x1005 COB-ID, default 0x080. Frames with unexpected payload length are discarded and counted by `Node::sync_length_errors()`. Applications can use the count to report EMCY 0x8240. |
 | SYNC producer | Yes | `SyncProducer` wired to 0x1005 bit 30 + 0x1006; transmit is two-phase, so refused pulses remain pending and local application occurs only after acceptance. Applies accepted pulses locally (transports do not loop back). Not generated in Stopped. |
-| SYNC counter overflow/value rules | Yes | Producer counts 1..=0x1019 then wraps; consumer accepts DLC 0 or 1 and synthesises a count when absent. |
+| SYNC counter overflow/value rules | Yes | Producer counts 1..=0x1019 then wraps. With 0x1019 absent or zero, the node consumes DLC 0. With counting enabled, it requires DLC 1 and accepts any counter byte as a pulse. |
 | Synchronous window length | Yes | OD 0x1007 bounds stack-owned synchronous TPDO retries; unit tests cover the inclusive boundary, expiry, and next-pulse reopening. |
 
 ## EMCY

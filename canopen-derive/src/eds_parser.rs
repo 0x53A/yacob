@@ -238,6 +238,23 @@ fn parse_eds_content_with_overrides(
         }
     }
 
+    // Mapped elements need individual field names in both OD and typed PDO
+    // codegen. Keep those objects as records, even if their elements match.
+    let mapped_indices: std::collections::HashSet<u16> = sections
+        .iter()
+        .filter_map(|(section, props)| {
+            let (index, subindex) = parse_section_index(section)?;
+            if subindex? == 0
+                || (!(0x1600..=0x17FF).contains(&index) && !(0x1A00..=0x1BFF).contains(&index))
+            {
+                return None;
+            }
+            let descriptor = get_prop(props, "DefaultValue")?;
+            let descriptor = u32::try_from(parse_int(&descriptor)?).ok()?;
+            Some((descriptor >> 16) as u16)
+        })
+        .collect();
+
     // Second pass: assemble records/arrays from sub-entries
     for (index, subs) in &record_subs {
         let mut sub_entries = Vec::new();
@@ -278,9 +295,7 @@ fn parse_eds_content_with_overrides(
                 // Only use EntryKind::Array for larger homogeneous arrays (4+ elements)
                 // where per-element defaults don't matter. Smaller arrays or arrays
                 // with non-zero defaults are kept as records to preserve defaults.
-                let elements: Vec<&SubEntry> =
-                    sub_entries.iter().filter(|s| s.subindex > 0).collect();
-                let all_zero_defaults = elements.iter().all(|e| {
+                let all_zero_defaults = sub_entries.iter().all(|e| {
                     e.var
                         .default_value
                         .as_ref()
@@ -296,28 +311,32 @@ fn parse_eds_content_with_overrides(
                         })
                         .unwrap_or(true) // None = no default = zero
                 });
-                let use_array = elements.len() >= 4 && all_zero_defaults;
+                let first = &sub_entries[0].var;
+                let contiguous_and_uniform = sub_entries.iter().enumerate().all(|(i, element)| {
+                    let var = &element.var;
+                    usize::from(element.subindex) == i + 1
+                        && var.type_name == first.type_name
+                        && var.access == first.access
+                        && var.pdo_mappable == first.pdo_mappable
+                        && var.capacity == first.capacity
+                });
+                let use_array = sub_entries.len() >= 4
+                    && all_zero_defaults
+                    && contiguous_and_uniform
+                    && !mapped_indices.contains(index);
 
                 if use_array {
-                    if let Some(first) = elements.first() {
-                        let element_type = first.var.type_name.clone();
-                        let count = elements.len();
-                        let access = first.var.access;
-                        let pdo_mappable = first.var.pdo_mappable;
-                        let element_capacity = first.var.capacity;
-
-                        entries.push(OdEntry {
-                            index: *index,
-                            name: Ident::new(&sanitize_name(&main_name), Span::call_site()),
-                            kind: EntryKind::Array(crate::dsl::ArrayDef {
-                                element_type,
-                                element_capacity,
-                                count,
-                                access,
-                                pdo_mappable,
-                            }),
-                        });
-                    }
+                    entries.push(OdEntry {
+                        index: *index,
+                        name: Ident::new(&sanitize_name(&main_name), Span::call_site()),
+                        kind: EntryKind::Array(crate::dsl::ArrayDef {
+                            element_type: first.type_name.clone(),
+                            element_capacity: first.capacity,
+                            count: sub_entries.len(),
+                            access: first.access,
+                            pdo_mappable: first.pdo_mappable,
+                        }),
+                    });
                 } else {
                     // Keep as record to preserve per-element defaults
                     entries.push(OdEntry {
@@ -455,11 +474,9 @@ fn extract_pdos(
                 sub,
                 "PDO mapping descriptor",
             )?;
-            if val != 0 {
-                if let Some(mapping) = resolve_mapping(val, entries) {
-                    mappings.push(mapping);
-                }
-            }
+            mappings.push(resolve_mapping(val, entries).ok_or_else(|| {
+                format!("0x{map_idx:04X} sub {sub}: unresolved active PDO mapping 0x{val:08X}")
+            })?);
         }
 
         // Push even with no mappings: a comm-only PDO (disabled placeholder,
@@ -526,11 +543,9 @@ fn extract_pdos(
                 sub,
                 "PDO mapping descriptor",
             )?;
-            if val != 0 {
-                if let Some(mapping) = resolve_mapping(val, entries) {
-                    mappings.push(mapping);
-                }
-            }
+            mappings.push(resolve_mapping(val, entries).ok_or_else(|| {
+                format!("0x{map_idx:04X} sub {sub}: unresolved active PDO mapping 0x{val:08X}")
+            })?);
         }
 
         pdos.push(PdoDef {
@@ -971,6 +986,33 @@ fn normalize_default(value: &str, data_type: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eds_array_keeps_sparse_and_pdo_mapped_elements_at_their_addresses() {
+        let array = |subindices: &[u8]| {
+            let mut eds = "[2000]\nObjectType=8\nParameterName=Channels\n".to_owned();
+            for subindex in subindices {
+                eds.push_str(&format!(
+                    "[2000sub{subindex:X}]\nParameterName=Channel {subindex}\nDataType=5\nAccessType=rw\n"
+                ));
+            }
+            eds
+        };
+        let (entries, _) = parse_eds_content(&array(&[1, 2, 3, 5])).unwrap();
+        let EntryKind::Record(subs) = &entries[0].kind else {
+            panic!("sparse addresses must be preserved");
+        };
+        assert_eq!(subs[3].subindex, 5);
+
+        let mut eds = array(&[1, 2, 3, 4]);
+        eds.push_str("[1800]\n[1A00sub0]\nDefaultValue=1\n[1A00sub1]\nDefaultValue=0x20000408\n");
+        let (_, pdos) = parse_eds_content(&eds).unwrap();
+        assert_eq!(pdos[0].mappings[0].field_name, "channels_channel_4");
+
+        let unresolved = eds.replace("0x20000408", "0x20000508");
+        let error = parse_eds_content(&unresolved).err().unwrap();
+        assert!(error.contains("unresolved active PDO mapping 0x20000508"));
+    }
 
     #[test]
     fn cob_id_defaults_do_not_truncate_or_ignore_expression_terms() {

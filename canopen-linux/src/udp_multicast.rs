@@ -64,7 +64,9 @@ fn decode_message(msg: WireMessage) -> Decoded {
 /// let transport = UdpMulticastTransport::new(None, None)?;
 /// ```
 pub struct UdpMulticastTransport {
-    socket: UdpSocket,
+    rx_socket: UdpSocket,
+    tx_socket: UdpSocket,
+    tx_addr: SocketAddr,
     dest: SocketAddr,
     buf: [u8; 1024],
     malformed: u64,
@@ -111,16 +113,24 @@ impl UdpMulticastTransport {
         }
         socket.bind(&SockAddr::from(bind_addr))?;
         socket.set_nonblocking(true)?;
-        socket.set_multicast_ttl_v4(1)?;
-        socket.set_multicast_loop_v4(true)?;
-        // Bind multicast to loopback so it works without network config
-        socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST)?;
+        let rx_socket: UdpSocket = socket.into();
+        rx_socket.join_multicast_v4(&mcast_addr, &Ipv4Addr::LOCALHOST)?;
 
-        let socket: UdpSocket = socket.into();
-        socket.join_multicast_v4(&mcast_addr, &Ipv4Addr::LOCALHOST)?;
+        // A private source port lets us suppress just this transport's echo.
+        // Other processes on loopback still need multicast loopback enabled.
+        let tx_socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        tx_socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
+        tx_socket.set_nonblocking(true)?;
+        tx_socket.set_multicast_ttl_v4(1)?;
+        tx_socket.set_multicast_loop_v4(true)?;
+        tx_socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST)?;
+        let tx_socket: UdpSocket = tx_socket.into();
+        let tx_addr = tx_socket.local_addr()?;
 
         Ok(Self {
-            socket,
+            rx_socket,
+            tx_socket,
+            tx_addr,
             dest,
             buf: [0u8; 1024],
             malformed: 0,
@@ -150,7 +160,7 @@ impl embedded_can::nb::Can for UdpMulticastTransport {
         let encoded =
             rmp_serde::to_vec_named(&msg).map_err(|_| nb::Error::Other(CanError::BusError))?;
 
-        self.socket
+        self.tx_socket
             .send_to(&encoded, self.dest)
             .map_err(|e| match e.kind() {
                 io::ErrorKind::WouldBlock => nb::Error::WouldBlock,
@@ -162,8 +172,9 @@ impl embedded_can::nb::Can for UdpMulticastTransport {
 
     fn receive(&mut self) -> nb::Result<Self::Frame, Self::Error> {
         loop {
-            match self.socket.recv_from(&mut self.buf) {
-                Ok((len, _src)) => {
+            match self.rx_socket.recv_from(&mut self.buf) {
+                Ok((_, src)) if src == self.tx_addr => {}
+                Ok((len, _)) => {
                     let decoded = match rmp_serde::from_slice::<WireMessage>(&self.buf[..len]) {
                         Ok(msg) => decode_message(msg),
                         Err(_) => Decoded::Malformed,
@@ -186,6 +197,41 @@ impl embedded_can::nb::Can for UdpMulticastTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embedded_can::nb::Can;
+    use std::time::Duration;
+
+    #[test]
+    fn multicast_delivers_to_peers_but_drops_the_senders_echo() {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut a = UdpMulticastTransport::new(None, Some(port)).unwrap();
+        let mut b = UdpMulticastTransport::new(None, Some(port)).unwrap();
+        let from_a = CanFrame::new(0x080, &[]).unwrap();
+        let from_b = CanFrame::new(0x081, &[]).unwrap();
+
+        a.transmit(&from_a).unwrap();
+        b.transmit(&from_b).unwrap();
+        for (transport, expected) in [(&mut a, from_b), (&mut b, from_a)] {
+            let start = std::time::Instant::now();
+            loop {
+                match transport.receive() {
+                    Ok(frame) => {
+                        assert_eq!(frame.raw_id(), expected.raw_id());
+                        assert_eq!(frame.data(), expected.data());
+                        break;
+                    }
+                    Err(nb::Error::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    result => panic!("expected peer frame, got {result:?}"),
+                }
+            }
+            assert!(matches!(transport.receive(), Err(nb::Error::WouldBlock)));
+        }
+    }
 
     fn message() -> WireMessage {
         WireMessage {

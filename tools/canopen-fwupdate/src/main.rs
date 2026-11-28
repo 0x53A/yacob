@@ -297,9 +297,13 @@ fn flash(
     corrupt: bool,
 ) -> Result<()> {
     let mut image = std::fs::read(path)?;
+    if image.is_empty() {
+        return Err("image is empty".into());
+    }
     if target == Target::Firmware && image.len() < 8 {
         return Err("image is too small to contain a vector table".into());
     }
+    let image_len = u32::try_from(image.len()).map_err(|_| "image exceeds the updater's size field")?;
     let crc = CRC32.checksum(&image);
     let vectors = (target == Target::Firmware).then(|| {
         (
@@ -352,7 +356,7 @@ fn flash(
 
     let capacity = read_u32(&mut can, node, UPDATE_INFO, 4)?;
     let base = read_u32(&mut can, node, UPDATE_INFO, 3)?;
-    if image.len() as u32 > capacity {
+    if image_len > capacity {
         return Err(format!(
             "image is {} bytes but the slot holds {capacity}",
             image.len()
@@ -361,7 +365,7 @@ fn flash(
     }
     // Catch an image linked for the wrong address before erasing anything.
     if let Some((_, reset)) = vectors {
-        if reset & 1 == 0 || reset < base || reset >= base + image.len() as u32 {
+        if reset & 1 == 0 || !reset.checked_sub(base).is_some_and(|offset| offset < image_len) {
             return Err(format!(
                 "image reset vector 0x{reset:08X} is not inside the slot at 0x{base:08X} — \
                  it was probably linked for a different address"
@@ -370,7 +374,7 @@ fn flash(
         }
     }
 
-    write_u32(&mut can, node, UPDATE_INFO, 1, image.len() as u32, T_SHORT)?;
+    write_u32(&mut can, node, UPDATE_INFO, 1, image_len, T_SHORT)?;
     write_u32(&mut can, node, PROGRAM_SW_ID, 1, crc, T_SHORT)?;
 
     println!("erasing...");

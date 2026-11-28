@@ -21,6 +21,7 @@ struct Inner {
     events: VecDeque<CanEvent>,
     running: bool,
     line_buf: Vec<u8>,
+    discarding_line: bool,
     serial_port: Option<SerialPort>,
     serial_writer: Option<WritableStreamDefaultWriter>,
 }
@@ -141,24 +142,19 @@ async fn read_loop(inner: Rc<RefCell<Inner>>, reader: ReadableStreamDefaultReade
 }
 
 fn process_byte(inner: &Rc<RefCell<Inner>>, byte: u8) {
+    let mut inner = inner.borrow_mut();
     if byte == b'\r' || byte == b'\n' {
-        let line = {
-            let inner_ref = inner.borrow();
-            if inner_ref.line_buf.is_empty() {
-                return;
-            }
-            String::from_utf8_lossy(&inner_ref.line_buf).to_string()
-        };
-        inner.borrow_mut().line_buf.clear();
-        if let Some(frame) = parse_slcan_frame(line.as_bytes()) {
-            inner.borrow_mut().events.push_back(CanEvent::Frame(frame));
+        if let Some(frame) = parse_slcan_frame(&inner.line_buf) {
+            inner.events.push_back(CanEvent::Frame(frame));
         }
-    } else {
-        let mut inner = inner.borrow_mut();
+        inner.line_buf.clear();
+        inner.discarding_line = false;
+    } else if !inner.discarding_line {
         if inner.line_buf.len() < 64 {
             inner.line_buf.push(byte);
         } else {
             inner.line_buf.clear();
+            inner.discarding_line = true;
         }
     }
 }

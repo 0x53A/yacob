@@ -64,6 +64,9 @@ Little-endian, `5 + DLC` bytes, one frame per WebSocket message:
 - `[4]` u8: DLC (0-8)
 - `[5..]` exactly DLC data bytes
 
+Standard data and RTR IDs must fit in 11 bits. The shared decoder rejects
+out-of-range standard IDs before a bridge or client can mask them.
+
 ## Build & Run
 
 ```sh

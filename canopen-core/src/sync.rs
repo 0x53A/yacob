@@ -98,12 +98,19 @@ pub struct SyncConsumer {
     /// 0 = disabled (no usable SYNC object configured).
     cob_id: u16,
     counter: u8,
+    expected_dlc: Option<u8>,
+    length_errors: u32,
 }
 
 impl SyncConsumer {
     /// A consumer listening on `cob_id`. Pass 0 to start disabled.
     pub const fn new(cob_id: u16) -> Self {
-        Self { cob_id, counter: 0 }
+        Self {
+            cob_id,
+            counter: 0,
+            expected_dlc: None,
+            length_errors: 0,
+        }
     }
 
     /// A consumer on the pre-defined COB-ID 0x080.
@@ -131,6 +138,16 @@ impl SyncConsumer {
         }
     }
 
+    /// Apply the node's OD 0x1019 value. Zero selects DLC 0 and a positive
+    /// overflow selects DLC 1. The counter range applies to the producer.
+    pub(crate) fn set_counter_overflow(&mut self, overflow: u8) {
+        let expected_dlc = Some(u8::from(overflow != 0));
+        if self.expected_dlc != expected_dlc {
+            self.expected_dlc = expected_dlc;
+            self.counter = 0;
+        }
+    }
+
     /// Forget the synthetic pulse count without changing the COB-ID.
     ///
     /// For NMT reset, which re-initialises communication objects: the count
@@ -138,6 +155,12 @@ impl SyncConsumer {
     /// (see [`set_cob_id`](Self::set_cob_id)).
     pub fn reset(&mut self) {
         self.counter = 0;
+    }
+
+    /// Number of frames discarded for an unexpected payload length on the
+    /// configured SYNC COB-ID. The count saturates and survives NMT resets.
+    pub const fn length_errors(&self) -> u32 {
+        self.length_errors
     }
 
     /// Process a frame. Returns the SYNC counter value when the frame is a
@@ -149,10 +172,19 @@ impl SyncConsumer {
     /// wrapping `u8` count of pulses seen. It wraps through zero after 255;
     /// callers must not treat it as a never-decreasing timestamp.
     pub fn process(&mut self, frame: &CanFrame) -> Option<u8> {
-        if self.cob_id == 0 || frame.raw_id() != self.cob_id || frame.raw_dlc() > 1 {
+        if self.cob_id == 0 || frame.raw_id() != self.cob_id {
             return None;
         }
-        if frame.raw_dlc() == 1 {
+        let dlc = frame.raw_dlc();
+        let wrong_length = match self.expected_dlc {
+            Some(expected) => dlc != expected,
+            None => dlc > 1,
+        };
+        if wrong_length {
+            self.length_errors = self.length_errors.saturating_add(1);
+            return None;
+        }
+        if dlc == 1 {
             let counter = frame.data()[0];
             self.counter = counter;
             Some(counter)

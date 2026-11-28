@@ -160,7 +160,7 @@ impl embedded_can::nb::Can for ChannelTransport {
     fn transmit(&mut self, frame: &Self::Frame) -> nb::Result<Option<Self::Frame>, Self::Error> {
         TX_CHANNEL
             .try_send(*frame)
-            .map_err(|_| nb::Error::Other(CanError::TxBufferFull))?;
+            .map_err(|_| nb::Error::WouldBlock)?;
         Ok(None)
     }
 
@@ -214,8 +214,8 @@ async fn can_rx_task(mut rx: CanRx<'static>) {
                     continue;
                 };
                 if let Some(frame) = CanFrame::new(id.as_raw(), envelope.frame.data()) {
-                    // A full queue means the protocol task is not keeping up.
-                    // Dropping is correct here: CANopen retries at its own layer.
+                    // A full RX queue drops the frame. A lost SDO request can
+                    // leave the client waiting until its transfer times out.
                     let _ = RX_CHANNEL.try_send(frame);
                 }
             }

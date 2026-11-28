@@ -1008,9 +1008,9 @@ class TestSync:
         )
 
     def test_sync_counter_byte_is_accepted(self, network, node):
-        """A SYNC with a counter byte (0x1019 in use on the master) is still a
-        SYNC; a longer frame is not."""
+        """The receiver validates the length and leaves the range to the producer."""
         node.sdo[0x1400][2].raw = 1
+        node.sdo[0x1019].raw = 7
         node.nmt.state = "OPERATIONAL"
         time.sleep(0.2)
 
@@ -1028,7 +1028,7 @@ class TestSync:
         time.sleep(0.3)
         assert node.sdo[0x6200][1].raw == 0x00
 
-        self._send_sync(network.bus, data=bytes([7]))
+        self._send_sync(network.bus, data=bytes([8]))
         time.sleep(0.3)
         assert node.sdo[0x6200][1].raw == 0x5A
 

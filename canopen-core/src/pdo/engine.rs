@@ -622,6 +622,9 @@ impl<const N: usize> TpdoEngine<N> {
 
     fn build_pdo_frame<OD: ObjectDictionary>(&self, pdo_idx: usize, od: &OD) -> Option<CanFrame> {
         let pdo = &self.pdos[pdo_idx];
+        if pdo.cob_id == 0 {
+            return None; // Reserved for NMT.
+        }
         let mut data = [0u8; 8];
         let mut object_data = [0u8; 8];
         let mut bit_offset: usize = 0;
@@ -1790,6 +1793,11 @@ mod tests {
         out.clear();
         engine.poll(&od, 200_000, &dirty, &mut out);
         assert_eq!(out.len(), 1);
+
+        engine.config_mut(PdoNumber::of::<1>()).unwrap().cob_id = 0;
+        out.clear();
+        engine.poll(&od, 300_000, &dirty, &mut out);
+        assert!(out.is_empty(), "PDO must never emit on the NMT COB-ID");
     }
 
     // ---- SYNC: synchronous RPDO buffering, synchronous acyclic TPDOs ----

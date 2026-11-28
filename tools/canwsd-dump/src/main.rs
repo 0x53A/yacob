@@ -70,6 +70,9 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    if args.count == Some(0) {
+        return Ok(());
+    }
     let url = build_url(&args.remote, args.filter.as_deref())?;
     let iface = interface_name(&args.remote);
 

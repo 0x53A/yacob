@@ -196,14 +196,13 @@ impl SdoEngine {
             return;
         }
 
-        // A short SDO response is malformed; the spec fixes the frame at 8
-        // bytes. Pad rather than drop so a sloppy server still completes.
-        let mut response = [0u8; 8];
-        let data = frame.data();
-        let len = data.len().min(8);
-        response[..len].copy_from_slice(&data[..len]);
+        let Ok(response) = <&[u8; 8]>::try_from(frame.data()) else {
+            let active = self.active.take().expect("checked above");
+            self.finish(active.request, Err("protocol error: SDO response must be 8 bytes".into()));
+            return;
+        };
 
-        match active.client.process_response(&response) {
+        match active.client.process_response(response) {
             SdoClientResult::SendNext(next) => {
                 self.tx.push_back(next);
                 // Progress resets the clock: a long segmented transfer must
@@ -265,6 +264,16 @@ mod tests {
     fn finish_active(engine: &mut SdoEngine) {
         let active = engine.active.take().expect("an active request");
         engine.finish(active.request, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn truncated_expedited_response_cannot_complete_a_read_successfully() {
+        let mut engine = SdoEngine::new();
+        engine.submit(read(1, 1));
+        engine.tick(Instant::now());
+        assert!(engine.next_tx().is_some());
+        engine.on_frame(&CanFrame::new(0x581, &[0x4B, 0x41, 0x60, 0, 0x42]).unwrap());
+        assert!(engine.next_done().unwrap().result.is_err());
     }
 
     #[test]

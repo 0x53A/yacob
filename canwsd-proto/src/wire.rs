@@ -50,6 +50,8 @@ pub enum DecodeError {
     BadDlc { dlc: u8 },
     /// Message length is not `5 + DLC`.
     LengthMismatch { expected: usize, actual: usize },
+    /// A standard CAN identifier has bits set above bit 10.
+    BadStandardId { id_word: u32 },
 }
 
 impl core::fmt::Display for DecodeError {
@@ -63,6 +65,7 @@ impl core::fmt::Display for DecodeError {
                     "length mismatch: expected {expected} bytes, got {actual}"
                 )
             }
+            Self::BadStandardId { id_word } => write!(f, "invalid standard CAN ID: {id_word:#010x}"),
         }
     }
 }
@@ -72,9 +75,9 @@ impl std::error::Error for DecodeError {}
 
 impl WireFrame {
     /// Create a frame from a raw id word and data. Returns `None` if data
-    /// exceeds 8 bytes.
+    /// exceeds 8 bytes or the standard CAN identifier is out of range.
     pub fn new(id_word: u32, data: &[u8]) -> Option<Self> {
-        if data.len() > 8 {
+        if data.len() > 8 || !Self::valid_id_word(id_word) {
             return None;
         }
         let mut buf = [0u8; 8];
@@ -84,6 +87,12 @@ impl WireFrame {
             dlc: data.len() as u8,
             data: buf,
         })
+    }
+
+    const fn valid_id_word(id_word: u32) -> bool {
+        // For error reports these bits describe error classes, not a bus ID.
+        id_word & (CAN_EFF_FLAG | CAN_ERR_FLAG) != 0
+            || id_word & !(CAN_RTR_FLAG | CAN_SFF_MASK) == 0
     }
 
     /// Raw id word including EFF/RTR/ERR flags.
@@ -147,6 +156,9 @@ impl WireFrame {
                 actual: buf.len(),
             });
         }
+        if !Self::valid_id_word(id_word) {
+            return Err(DecodeError::BadStandardId { id_word });
+        }
         let mut data = [0u8; 8];
         data[..dlc as usize].copy_from_slice(&buf[WIRE_HEADER_SIZE..expected]);
         Ok(Self { id_word, dlc, data })
@@ -191,6 +203,22 @@ mod tests {
     #[test]
     fn new_rejects_oversized_payload() {
         assert_eq!(WireFrame::new(0x123, &[0; 9]), None);
+    }
+
+    #[test]
+    fn rejects_out_of_range_standard_ids_without_affecting_extended_or_error_frames() {
+        for flags in [0, CAN_RTR_FLAG] {
+            let id_word = flags | 0x800;
+            assert!(WireFrame::new(id_word, &[]).is_none());
+            let mut buf = [0; WIRE_HEADER_SIZE];
+            buf[..4].copy_from_slice(&id_word.to_le_bytes());
+            assert_eq!(WireFrame::decode(&buf), Err(DecodeError::BadStandardId { id_word }));
+        }
+        for flags in [CAN_EFF_FLAG, CAN_ERR_FLAG] {
+            let frame = WireFrame::new(flags | 0x800, &[]).unwrap();
+            let (buf, len) = frame.encode();
+            assert_eq!(WireFrame::decode(&buf[..len]), Ok(frame));
+        }
     }
 
     #[test]

@@ -176,6 +176,9 @@ Node 42 on `can0` at 500 kbit/s, against a real EMDM board:
 - `RX_CHANNEL` is 64 deep, not 16. An SDO block transfer delivers up to 127
   back-to-back frames — roughly 7.5 per millisecond at 500 kbit/s — while the
   protocol task drains it once per millisecond.
+- A full TX channel returns `WouldBlock` so the node can retry boot-up and
+  other pending frames. A full RX channel drops incoming frames, which can
+  cause the remote SDO client to time out.
 
 ## Installing over some other firmware
 

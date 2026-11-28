@@ -1,6 +1,6 @@
 # canopen-rs
 
-## Review status — 2026-11-04
+## Review status — 2026-11-24
 
 [`_Tasks/known-issues.md`](_Tasks/known-issues.md) is the canonical index of
 open defects (K/R items), architecture/complexity debt (A items) and the
@@ -8,6 +8,9 @@ ergonomic backlog. It describes current state only; fix history is in the
 dated `_Tasks/review-*.md` records and git. Keep it current when fixing or
 finding issues. [Architecture notes](_Tasks/architecture-review-2026-09-07.md)
 are proposals for discussion, not user decisions.
+The [2026-11-24 review](_Tasks/review-2026-11-24.md) records the latest static
+code review passes (K46–K67); the [2026-11-20 review](_Tasks/review-2026-11-20.md)
+covers the prior fix pass and architecture priorities.
 
 CANopen protocol stack for embedded Rust. `no_std`, `no_alloc`, uses `embedded-can` 0.4 traits.
 
@@ -43,8 +46,8 @@ cd examples/stm32-node
 cargo build --release
 probe-rs run --chip STM32G431KBTx target/thumbv7em-none-eabihf/release/stm32-canopen-node
 
-# HIL tests (requires CAN hardware or vcan)
-CAN_IFACE=can0 cargo test -p hil-tests -- --test-threads=1 --ignored
+# HIL tests (requires SLCAN adapter + Nucleo-G431KB)
+SLCAN_PORT=/dev/ttyACM1 cargo test -p hil-tests -- --test-threads=1 --ignored
 ```
 
 ## Architecture
@@ -312,6 +315,8 @@ generic browser panel; it is a known follow-up, not done.
 | `MailboxTransport` | canopen-core | N/A | ISR↔task bridging on MCU |
 
 All implement `embedded_can::nb::Can<Frame = CanFrame>`.
+`UdpMulticastTransport` uses a per-instance source port to suppress its own
+transmissions while preserving multicast loopback to local peers.
 
 The SLCAN protocol driver (`canopen_core::slcan`) is sans-IO and generic over
 the `SerialPort` byte-stream trait, so it works in `no_std` (e.g. over an MCU
@@ -330,7 +335,7 @@ UART). Backends: `canopen_linux::slcan::UnixSerialPort` (unix-only, with
   sudo slcand -o -c -s6 /dev/ttyUSB0 slcan0   # s6 = 500kbps
   sudo ip link set up slcan0
   ```
-- Run HIL tests: `CAN_IFACE=slcan0 cargo test -p hil-tests -- --test-threads=1 --ignored`
+- Run HIL tests (direct serial SLCAN; defaults to `/dev/ttyACM1`): `SLCAN_PORT=/dev/ttyACM1 cargo test -p hil-tests -- --test-threads=1 --ignored`
 
 ## STM32 Notes
 

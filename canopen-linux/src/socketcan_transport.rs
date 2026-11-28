@@ -48,10 +48,25 @@ impl SocketcanTransport {
 
     /// Blocking receive with timeout. Returns None on timeout.
     pub fn recv_blocking(&self, timeout: std::time::Duration) -> Option<CanFrame> {
-        self.set_read_timeout(timeout).ok()?;
-        match self.socket.read_frame() {
-            Ok(frame) => sc_frame_to_canframe(&frame),
-            Err(_) => None,
+        let start = std::time::Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match self.socket.read_frame_timeout(remaining) {
+                Ok(frame) => {
+                    if let Some(frame) = sc_frame_to_canframe(&frame) {
+                        return Some(frame);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return None,
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
         }
     }
 }
@@ -71,10 +86,19 @@ impl embedded_can::nb::Can for SocketcanTransport {
     }
 
     fn receive(&mut self) -> nb::Result<Self::Frame, Self::Error> {
-        match self.socket.read_frame() {
-            Ok(frame) => sc_frame_to_canframe(&frame).ok_or(nb::Error::WouldBlock),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(nb::Error::WouldBlock),
-            Err(_) => Err(nb::Error::Other(CanError::BusError)),
+        loop {
+            match self.socket.read_frame() {
+                Ok(frame) => {
+                    if let Some(frame) = sc_frame_to_canframe(&frame) {
+                        return Ok(frame);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(nb::Error::WouldBlock);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(nb::Error::Other(CanError::BusError)),
+            }
         }
     }
 }

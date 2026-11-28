@@ -111,7 +111,7 @@ impl embedded_can::nb::Can for ChannelTransport {
     fn transmit(&mut self, frame: &Self::Frame) -> nb::Result<Option<Self::Frame>, Self::Error> {
         NODE_TX
             .try_send(*frame)
-            .map_err(|_| nb::Error::Other(CanError::TxBufferFull))?;
+            .map_err(|_| nb::Error::WouldBlock)?;
         Ok(None)
     }
 
