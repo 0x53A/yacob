@@ -67,6 +67,16 @@ SLCAN_PORT=/dev/ttyACM1 cargo test -p hil-tests -- --test-threads=1 --ignored
 - `NmtCommand::to_frame(target)` builds NMT CAN frames (available in no_std for embedded masters).
 - `NmtState::from_heartbeat_byte(b)` decodes heartbeat state bytes.
 - `Node::request_reset(ResetType)` triggers a CANopen-layer reset from application code. `Node::take_reset_event()` reports the latest reset (local or NMT-commanded) as an `Option<ResetType>`, so an app can distinguish Reset Application from Reset Communication for state that lives outside the OD. Communication reinitialization itself is the stack's job; multiple unobserved resets coalesce to the latest type.
+- `Node::nmt_session()` returns a wrapping `NmtSession` for equality comparisons.
+  It changes on NMT state transitions, including Stop followed by Start in the
+  same `process()` call, and on accepted resets. To keep an application command
+  valid only for the Operational period in which it was accepted, require both
+  `node.state() == NmtState::Operational` and equality with the saved session.
+- `Node::heartbeat_boot_count(node_id)` reads a remote boot counter without
+  consuming heartbeat events. It returns `None` for an unmonitored node and
+  `Some(0)` before the first boot-up frame. The wrapping count survives a
+  timeout-only edit to the same 0x1016 entry and restarts when the monitor is
+  removed or replaced, or when the local node resets.
 - `Node::events_dropped()` tracks event queue overflow count for debugging.
 - **EMCY error register**: `set_error(code, bits, data)` always adds `error_register::GENERIC` alongside the reported category. `clear_error(bits)` treats GENERIC as a consequence rather than a cause — clearing the last active category clears GENERIC with it and emits the error-reset EMCY (0x0000), clearing GENERIC alone does nothing while another category is active, and clearing when no error was set sends nothing. `clear_all()` is unconditional by design and always announces, so it stays usable as a plain "this device is healthy" statement. A `u8` VAR at OD 0x1001 mirrors the register (`ObjectDictionary::store_error_register`, generated) and is change-notified, so SDO reads and TPDO mappings see it. EMCY frames evicted from the 4-frame pending queue are counted in `node.emcy_dropped()`.
 - `ObjectDictionary::validate_write()` pre-write hook called by SDO server before committing writes.

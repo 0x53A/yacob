@@ -37,7 +37,7 @@ pub use emcy::{build_emcy_frame, error_register, EmcyErrorCode, EmcyMessage, Emc
 pub use events::CanOpenEvent;
 pub use heartbeat::{HeartbeatEvent, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer};
 pub use lss::{LssEvent, LssIdentity, LssMode, LssSlave};
-pub use nmt::{NmtCommand, NmtHandler, NmtState, NmtTransition};
+pub use nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
 #[cfg(feature = "embassy")]
 pub use node::SharedNode;
 pub use node::{Node, NodeConfig, ResetType};

@@ -98,15 +98,41 @@ pub enum NmtTransition {
     ResetCommunication,
 }
 
+/// Monotonic wrapping counter of a node's NMT state transitions.
+///
+/// Values are intended to be compared only for equality (`==` / `!=`). An
+/// application command authorized in session `s` remains valid while
+/// `node.state() == NmtState::Operational && node.nmt_session() == s`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NmtSession(u32);
+
+impl NmtSession {
+    pub(crate) const fn new() -> Self {
+        Self(0)
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    /// Raw wrapping counter value (for diagnostics/logging; compare
+    /// `NmtSession` values only for equality).
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 /// NMT state machine handler.
 pub struct NmtHandler {
     state: NmtState,
+    session: NmtSession,
 }
 
 impl NmtHandler {
     pub const fn new() -> Self {
         Self {
             state: NmtState::Initializing,
+            session: NmtSession::new(),
         }
     }
 
@@ -114,9 +140,23 @@ impl NmtHandler {
         self.state
     }
 
+    /// Monotonic wrapping counter of this handler's NMT state transitions.
+    pub const fn session(&self) -> NmtSession {
+        self.session
+    }
+
+    /// Re-enter Initializing for a local reset without resetting `session`.
+    pub fn reset(&mut self) {
+        self.state = NmtState::Initializing;
+        self.session.advance();
+    }
+
     /// Called after node initialization completes.
     pub fn boot_complete(&mut self) {
-        self.state = NmtState::PreOperational;
+        if self.state != NmtState::PreOperational {
+            self.state = NmtState::PreOperational;
+            self.session.advance();
+        }
     }
 
     /// Process an incoming NMT command (from COB-ID 0x000).
@@ -139,7 +179,10 @@ impl NmtHandler {
         // so the application reset is not lost; a repeated reset is redundant.
         if self.state == NmtState::Initializing {
             return match cmd {
-                NmtCommand::ResetNode => NmtTransition::ResetApplication,
+                NmtCommand::ResetNode => {
+                    self.session.advance();
+                    NmtTransition::ResetApplication
+                }
                 _ => NmtTransition::None,
             };
         }
@@ -153,6 +196,7 @@ impl NmtHandler {
             return NmtTransition::None;
         }
         self.state = new_state;
+        self.session.advance();
         match cmd {
             NmtCommand::ResetNode => NmtTransition::ResetApplication,
             NmtCommand::ResetCommunication => NmtTransition::ResetCommunication,

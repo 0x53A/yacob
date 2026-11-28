@@ -4,7 +4,7 @@ use crate::heartbeat::{
     HeartbeatEvent, HeartbeatEventBuf, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer,
 };
 use crate::lss::{LssIdentity, LssSlave};
-use crate::nmt::{NmtCommand, NmtHandler, NmtState, NmtTransition};
+use crate::nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
 use crate::od::ObjectDictionary;
 use crate::od::OdEvent;
 #[cfg(feature = "embassy")]
@@ -532,6 +532,11 @@ impl<
                 {
                     Some(existing)
                 }
+                (Some((node, time)), Some(existing))
+                    if preserve_monitor_state && existing.node_id() == node =>
+                {
+                    Some(HeartbeatMonitor::new(node, time).with_boot_count(existing.boot_count()))
+                }
                 (Some((node, time)), _) => Some(HeartbeatMonitor::new(node, time)),
                 (None, _) => None,
             };
@@ -697,6 +702,21 @@ impl<
 
     pub fn state(&self) -> NmtState {
         self.nmt.state()
+    }
+
+    /// Monotonic wrapping counter of this node's NMT state transitions.
+    ///
+    /// Increments on every actual NMT state change: remote Start, Stop, or
+    /// Pre-Operational commands that change state, Reset Node / Reset
+    /// Communication (including escalation while Initializing), local
+    /// [`request_reset`](Self::request_reset), boot completion, and
+    /// `auto_start`. Unchanged by commands for other nodes, no-op commands, or
+    /// periodic non-Operational cleanup inside [`process`](Self::process).
+    ///
+    /// Applications can tie authorization to a specific Operational period by
+    /// checking `node.state() == NmtState::Operational && node.nmt_session() == session`.
+    pub const fn nmt_session(&self) -> NmtSession {
+        self.nmt.session()
     }
 
     pub fn od(&self) -> &OD {
@@ -882,6 +902,22 @@ impl<
             .unwrap_or(HeartbeatMonitorState::Disabled)
     }
 
+    /// Number of boot-up frames (NMT state `0x00`) received from a monitored
+    /// node (0x1016 consumer), wrapping on overflow. Returns `None` if no
+    /// 0x1016 entry monitors that node, or `Some(count)` otherwise (starting
+    /// at `Some(0)` before any boot-up frame arrives).
+    ///
+    /// Unlike [`next_heartbeat_event`](Self::next_heartbeat_event), this is a
+    /// non-destructive level query so multiple consumers can detect remote
+    /// resets without stealing events from the shared queue.
+    pub fn heartbeat_boot_count(&self, node: NodeId) -> Option<u32> {
+        self.hb_monitors
+            .iter()
+            .flatten()
+            .find(|m| m.node_id() == node)
+            .map(|m| m.boot_count())
+    }
+
     /// Number of events dropped due to event queue overflow (OD events and
     /// heartbeat-consumer events combined).
     ///
@@ -916,11 +952,8 @@ impl<
         self.sync_heartbeat_from_od(false);
         self.reset_sync_state();
         match reset_type {
-            ResetType::Application => {
-                self.nmt = NmtHandler::new();
-            }
-            ResetType::Communication => {
-                self.nmt = NmtHandler::new();
+            ResetType::Application | ResetType::Communication => {
+                self.nmt.reset();
             }
         }
     }
@@ -981,7 +1014,10 @@ impl<
     /// Main processing function. Call this periodically (e.g., every 1ms).
     ///
     /// Drains received frames from the transport, handles protocol logic,
-    /// and queues outgoing frames (heartbeat, PDO, SDO responses).
+    /// and queues outgoing frames (heartbeat, PDO, SDO responses). All timers,
+    /// timeouts, and periodic producers are driven by `clock`, so calling
+    /// `process()` multiple times within the same tick or at the same
+    /// timestamp is safe.
     pub fn process(
         &mut self,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
@@ -4292,5 +4328,221 @@ mod tests {
         let after = drain_frames_with_id(&transport, 0x080);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].data(), &[1], "counter carried across the reset");
+    }
+
+    #[test]
+    fn nmt_session_counts_stop_and_start_in_same_process_batch() {
+        let (mut node, mut transport) = make_event_node();
+        node.process(&mut transport, &TestClock(0)); // boot -> PreOp (+1)
+        transport
+            .store_received(NmtCommand::StartRemoteNode.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(1_000)); // PreOp -> Op (+1)
+        assert_eq!(node.state(), NmtState::Operational);
+        let before = node.nmt_session();
+
+        transport
+            .store_received(NmtCommand::StopRemoteNode.to_frame(1))
+            .unwrap();
+        transport
+            .store_received(NmtCommand::StartRemoteNode.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(2_000));
+
+        assert_eq!(node.state(), NmtState::Operational);
+        assert_eq!(node.nmt_session().raw(), before.raw().wrapping_add(2));
+    }
+
+    #[test]
+    fn nmt_session_ignores_other_nodes_noops_and_idle_cleanup() {
+        let (mut node, mut transport) = make_hb_node(HbOd {
+            producer_time: 0,
+            consumer: [0; 3],
+        });
+        let initial = node.nmt_session();
+        assert_eq!(initial.raw(), 0);
+
+        // Boot -> PreOperational (+1)
+        node.process(&mut transport, &TestClock(0));
+        assert_eq!(node.state(), NmtState::PreOperational);
+        assert_eq!(node.nmt_session().raw(), 1);
+
+        // Repeated idle process() calls while PreOperational do not advance
+        for t in [1_000, 2_000, 3_000] {
+            node.process(&mut transport, &TestClock(t));
+            assert_eq!(node.nmt_session().raw(), 1);
+        }
+
+        // Stop for another node does not advance
+        transport
+            .store_received(NmtCommand::StopRemoteNode.to_frame(2))
+            .unwrap();
+        node.process(&mut transport, &TestClock(4_000));
+        assert_eq!(node.state(), NmtState::PreOperational);
+        assert_eq!(node.nmt_session().raw(), 1);
+
+        // Broadcast Stop advances (+1)
+        transport
+            .store_received(NmtCommand::StopRemoteNode.to_frame(0))
+            .unwrap();
+        node.process(&mut transport, &TestClock(5_000));
+        assert_eq!(node.state(), NmtState::Stopped);
+        assert_eq!(node.nmt_session().raw(), 2);
+
+        // Repeated idle process() while Stopped and redundant Stop do not advance
+        for t in [6_000, 7_000] {
+            node.process(&mut transport, &TestClock(t));
+            assert_eq!(node.nmt_session().raw(), 2);
+        }
+        transport
+            .store_received(NmtCommand::StopRemoteNode.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(8_000));
+        assert_eq!(node.nmt_session().raw(), 2);
+
+        // Start advances (+1), redundant Start while Operational does not
+        transport
+            .store_received(NmtCommand::StartRemoteNode.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(9_000));
+        assert_eq!(node.state(), NmtState::Operational);
+        assert_eq!(node.nmt_session().raw(), 3);
+
+        transport
+            .store_received(NmtCommand::StartRemoteNode.to_frame(0))
+            .unwrap();
+        node.process(&mut transport, &TestClock(10_000));
+        assert_eq!(node.nmt_session().raw(), 3);
+    }
+
+    #[test]
+    fn nmt_session_counts_resets_escalation_request_reset_and_auto_start() {
+        // auto_start boots Initializing -> PreOperational -> Operational (+2)
+        let config = NodeConfig::<0, 0> {
+            node_id: NodeId::new(1).unwrap(),
+            heartbeat_interval_ms: 0,
+            auto_start: true,
+            tpdo: [],
+            rpdo: [],
+            sdo_servers: [],
+            identity: LssIdentity::default(),
+        };
+        let mut node: Node<HbOd, 0, 0> = Node::new(
+            config,
+            HbOd {
+                producer_time: 0,
+                consumer: [0; 3],
+            },
+        );
+        let mut transport: MailboxTransport<8, 8> = MailboxTransport::new();
+        assert_eq!(node.nmt_session().raw(), 0);
+
+        node.process(&mut transport, &TestClock(0));
+        assert_eq!(node.state(), NmtState::Operational);
+        assert_eq!(node.nmt_session().raw(), 2);
+
+        // Reset Communication (+1) followed by Reset Node escalation while
+        // Initializing (+1) in the same batch
+        transport
+            .store_received(NmtCommand::ResetCommunication.to_frame(1))
+            .unwrap();
+        transport
+            .store_received(NmtCommand::ResetNode.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(1_000));
+        assert_eq!(node.state(), NmtState::Initializing);
+        assert_eq!(node.nmt_session().raw(), 4);
+
+        // Next process() boots: Init -> PreOp (+1) -> Operational (+1)
+        node.process(&mut transport, &TestClock(2_000));
+        assert_eq!(node.state(), NmtState::Operational);
+        assert_eq!(node.nmt_session().raw(), 6);
+
+        // Local request_reset() advances immediately (+1) without zeroing
+        node.request_reset(ResetType::Communication);
+        assert_eq!(node.state(), NmtState::Initializing);
+        assert_eq!(node.nmt_session().raw(), 7);
+
+        // Boot after request_reset(): Init -> PreOp (+1) -> Operational (+1)
+        node.process(&mut transport, &TestClock(3_000));
+        assert_eq!(node.state(), NmtState::Operational);
+        assert_eq!(node.nmt_session().raw(), 9);
+    }
+
+    #[test]
+    fn heartbeat_boot_count_tracks_bootups_without_draining_events_and_survives_timeout_edit() {
+        let remote = NodeId::new(5).unwrap();
+        let unmonitored = NodeId::new(6).unwrap();
+        let (mut node, mut transport) = make_hb_node(HbOd {
+            producer_time: 0,
+            consumer: [(5 << 16) | 200, 0, 0],
+        });
+        node.process(&mut transport, &TestClock(0)); // boot
+        while transport.next_to_transmit().is_some() {}
+
+        assert_eq!(node.heartbeat_boot_count(remote), Some(0));
+        assert_eq!(node.heartbeat_boot_count(unmonitored), None);
+
+        // First boot-up counts
+        transport
+            .store_received(CanFrame::new(0x705, &[0x00]).unwrap())
+            .unwrap();
+        node.process(&mut transport, &TestClock(10_000));
+        assert_eq!(node.heartbeat_boot_count(remote), Some(1));
+
+        // Normal heartbeat does not increment
+        transport
+            .store_received(CanFrame::new(0x705, &[0x05]).unwrap())
+            .unwrap();
+        node.process(&mut transport, &TestClock(20_000));
+        assert_eq!(node.heartbeat_boot_count(remote), Some(1));
+
+        // Editing only the timeout via SDO (0x1016:1) preserves boot_count
+        let entry = (5u32 << 16) | 500;
+        let bytes = entry.to_le_bytes();
+        let req = [0x23, 0x16, 0x10, 0x01, bytes[0], bytes[1], bytes[2], bytes[3]];
+        transport
+            .store_received(CanFrame::new(0x601, &req).unwrap())
+            .unwrap();
+        node.process(&mut transport, &TestClock(30_000));
+        let resp = transport.next_to_transmit().unwrap();
+        assert_eq!(resp.data()[0], 0x60);
+        assert_eq!(node.heartbeat_boot_count(remote), Some(1));
+
+        // Another boot-up increments on top of the preserved count without
+        // requiring next_heartbeat_event() to be drained
+        transport
+            .store_received(CanFrame::new(0x705, &[0x00]).unwrap())
+            .unwrap();
+        node.process(&mut transport, &TestClock(40_000));
+        assert_eq!(node.heartbeat_boot_count(remote), Some(2));
+        assert!(node.next_heartbeat_event().is_some());
+    }
+
+    #[test]
+    fn repeated_process_calls_at_same_timestamp_do_not_double_fire() {
+        let (mut node, mut transport) = make_hb_node(HbOd {
+            producer_time: 100, // 100 ms heartbeat
+            consumer: [(5 << 16) | 200, 0, 0],
+        });
+        node.process(&mut transport, &TestClock(0)); // boot
+        while transport.next_to_transmit().is_some() {}
+        let session = node.nmt_session();
+
+        // At t = 100 ms, the first call emits one heartbeat; repeated calls at
+        // the exact same timestamp must not emit duplicates or advance session.
+        for _ in 0..8 {
+            node.process(&mut transport, &TestClock(100_000));
+        }
+        assert_eq!(drain_heartbeats(&transport).len(), 1);
+        assert_eq!(node.nmt_session(), session);
+
+        // Same for SYNC production: only one pulse at the period boundary.
+        let (mut sync_node, mut sync_transport) =
+            make_sync_node(sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 0));
+        for _ in 0..8 {
+            sync_node.process(&mut sync_transport, &TestClock(10_000));
+        }
+        assert_eq!(drain_frames_with_id(&sync_transport, 0x080).len(), 1);
     }
 }

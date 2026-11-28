@@ -139,6 +139,7 @@ pub struct HeartbeatMonitor {
     node_id: NodeId,
     timeout_ms: u16,
     state: HeartbeatMonitorState,
+    boot_count: u32,
 }
 
 impl HeartbeatMonitor {
@@ -147,7 +148,13 @@ impl HeartbeatMonitor {
             node_id,
             timeout_ms,
             state: HeartbeatMonitorState::Waiting,
+            boot_count: 0,
         }
+    }
+
+    pub(crate) const fn with_boot_count(mut self, boot_count: u32) -> Self {
+        self.boot_count = boot_count;
+        self
     }
 
     /// The monitored producer's node id.
@@ -165,6 +172,12 @@ impl HeartbeatMonitor {
         self.state
     }
 
+    /// Number of boot-up frames (NMT state `0x00`) received from this node,
+    /// wrapping on overflow. Includes the first boot-up frame.
+    pub const fn boot_count(&self) -> u32 {
+        self.boot_count
+    }
+
     /// Feed a received heartbeat frame. Returns true if it was for our node
     /// (whether or not it produced events).
     pub fn process(
@@ -180,6 +193,9 @@ impl HeartbeatMonitor {
         let Some(new_state) = NmtState::from_heartbeat_byte(state_byte) else {
             return true;
         };
+        if new_state == NmtState::Initializing {
+            self.boot_count = self.boot_count.wrapping_add(1);
+        }
         let node = self.node_id;
         match self.state {
             HeartbeatMonitorState::Disabled | HeartbeatMonitorState::Waiting => {
@@ -418,5 +434,36 @@ mod tests {
         assert!(m.process(node, 0xFF, 1_000_000, &mut evts));
         assert!(evts.is_empty());
         assert_eq!(m.state(), HeartbeatMonitorState::Waiting);
+        assert_eq!(m.boot_count(), 0);
+    }
+
+    #[test]
+    fn monitor_boot_count_tracks_every_bootup_frame_only() {
+        let node = NodeId::new(5).unwrap();
+        let other = NodeId::new(6).unwrap();
+        let mut m = HeartbeatMonitor::new(node, 200);
+        let mut evts = HeartbeatEventBuf::new();
+
+        assert_eq!(m.boot_count(), 0);
+
+        // Boot-up for another node does not count
+        assert!(!m.process(other, 0x00, 1_000, &mut evts));
+        assert_eq!(m.boot_count(), 0);
+
+        // First boot-up counts
+        assert!(m.process(node, 0x00, 2_000, &mut evts));
+        assert_eq!(m.boot_count(), 1);
+
+        // Normal heartbeats do not increment
+        for state in [0x7F, 0x05, 0x04] {
+            evts.clear();
+            assert!(m.process(node, state, 3_000, &mut evts));
+            assert_eq!(m.boot_count(), 1);
+        }
+
+        // Subsequent boot-up increments
+        evts.clear();
+        assert!(m.process(node, 0x00, 4_000, &mut evts));
+        assert_eq!(m.boot_count(), 2);
     }
 }
