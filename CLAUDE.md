@@ -11,6 +11,10 @@ are proposals for discussion, not user decisions.
 The [2026-11-24 review](_Tasks/review-2026-11-24.md) records the latest static
 code review passes (K46–K67); the [2026-11-20 review](_Tasks/review-2026-11-20.md)
 covers the prior fix pass and architecture priorities.
+The [sans-IO core RFC](_Tasks/sans-io-core-spec.md) (v8.2) is **frozen** (2026-11-29) and
+is the implementation plan. Phases 0 and 1 cover CI, protocol fixes and the initial cleanup
+(§11). Phase 2a.1 enforces disabled-PDO remapping on SDO. The stack-owned
+communication store is next.
 
 CANopen protocol stack for embedded Rust. `no_std`, `no_alloc`, uses `embedded-can` 0.4 traits.
 
