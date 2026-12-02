@@ -235,3 +235,7 @@ hardcoded. So the host cannot push more than 256 bytes per transfer, and the
 not affected — `canopen_linux::sdo_helpers::sdo_upload` allocates the full 889.
 
 This costs roughly 3.5x in wall-clock time on a full image.
+
+
+The app yields to the Embassy executor for 20 ms before resetting into the
+bootloader so the CAN TX task can send the SDO response.

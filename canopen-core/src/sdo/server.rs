@@ -1,5 +1,5 @@
 use crate::nmt::NmtState;
-use crate::od::{ObjectDictionary, OdError, OdEvent, OdEventSource};
+use crate::od::{AccessType, ObjectDictionary, OdError, OdEvent, OdEventSource};
 use crate::sdo::protocol::*;
 use heapless::Deque;
 
@@ -729,12 +729,6 @@ impl SdoServer {
                     {
                         let ackseq = request[1];
                         let new_blksize = request[2];
-                        if !(1..=MAX_BLKSIZE).contains(&new_blksize) {
-                            let (index, subindex) = (state.index, state.subindex);
-                            self.transfer = None;
-                            *response = encode_abort(index, subindex, AbortCode::InvalidBlockSize);
-                            return Ok(());
-                        }
                         if ackseq > state.last_seqno {
                             let (index, subindex) = (state.index, state.subindex);
                             self.transfer = None;
@@ -752,7 +746,6 @@ impl SdoServer {
                             (state.subblock_start_offset + acknowledged).min(state.total_len);
                         state.crc = crc16_ccitt_update(0, &state.buf[..state.offset]);
                         state.subblock_start_offset = state.offset;
-                        state.blksize = new_blksize;
                         state.last_activity_us = now_us;
 
                         if ackseq == state.last_seqno && state.offset == state.total_len {
@@ -767,7 +760,15 @@ impl SdoServer {
                             self.transfer = None;
                             Ok(())
                         } else {
-                            // More data to send — start next sub-block
+                            // Only an ACK that requests another sub-block needs a block size.
+                            if !(1..=MAX_BLKSIZE).contains(&new_blksize) {
+                                let (index, subindex) = (state.index, state.subindex);
+                                self.transfer = None;
+                                *response =
+                                    encode_abort(index, subindex, AbortCode::InvalidBlockSize);
+                                return Ok(());
+                            }
+                            state.blksize = new_blksize;
                             state.seqno = 1;
                             state.last_seqno = 0;
                             Err(()) // poll_block_upload sends segments
@@ -865,11 +866,13 @@ impl SdoServer {
                         let n_unused = ((request[0] >> 2) & 0x07) as usize;
                         let client_crc = (request[1] as u16) | ((request[2] as u16) << 8);
 
-                        // The final segment always carries 7 data bytes, of
-                        // which at least one must be valid, so only 0..=6 unused
-                        // bytes are possible. Reject n=7 rather than silently
-                        // truncating a full segment of payload.
-                        if n_unused > 6 || state.offset < n_unused {
+                        // A single padding-only segment represents an empty download.
+                        if !state.awaiting_end
+                            || state.offset < n_unused
+                            || (n_unused == 7
+                                && (state.offset != 7
+                                    || (state.size_indicated && state.total_len != 0)))
+                        {
                             let (index, subindex) = (state.index, state.subindex);
                             self.transfer = None;
                             *response = encode_abort(index, subindex, AbortCode::DataTransferError);
@@ -1068,10 +1071,35 @@ fn validate_download<OD: ObjectDictionary>(
         data,
     )?;
     validate_pdo_cob_id_write(ctx.cob_ids, ctx.sync_cob_id, index, subindex, data)?;
+    validate_pdo_mapping_access(od, index, subindex)?;
     validate_sync_cob_id_write(ctx.cob_ids, ctx.reserved_cob_ids, index, subindex, data)?;
     validate_sync_counter_overflow_write(index, subindex, data)?;
     od.validate_write(index, subindex, data)
         .map_err(|e| od_write_abort(od, index, subindex, data.len(), e))
+}
+
+/// Mutable mapping records can only be edited while the corresponding PDO is disabled.
+fn validate_pdo_mapping_access(
+    od: &impl ObjectDictionary,
+    index: u16,
+    subindex: u8,
+) -> Result<(), AbortCode> {
+    if !matches!(index, 0x1600..=0x17FF | 0x1A00..=0x1BFF) {
+        return Ok(());
+    }
+    if !od
+        .lookup(index, subindex)
+        .is_some_and(|meta| matches!(meta.access, AccessType::Rw | AccessType::Wo))
+    {
+        return Ok(());
+    }
+    let mut bytes = [0; 4];
+    if matches!(od.read(index - 0x200, 1, &mut bytes), Ok(4))
+        && u32::from_le_bytes(bytes) & 0x8000_0000 == 0
+    {
+        return Err(AbortCode::DataTransferDeviceState);
+    }
+    Ok(())
 }
 
 /// CiA 301 rules for 0x1005 (COB-ID SYNC message).
@@ -1757,7 +1785,7 @@ mod tests {
         assert_eq!(retry_second[0], 0x82);
         assert_eq!(&retry_second[1..7], &od.long_data[14..20]);
 
-        let final_ack = [0xA2, 2, 2, 0, 0, 0, 0, 0];
+        let final_ack = [0xA2, 2, 0, 0, 0, 0, 0, 0];
         server
             .process(
                 &final_ack,
@@ -1981,8 +2009,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp[0], 0xA4);
 
-        // One final 7-byte segment.
-        let segment = [0x81, 1, 2, 3, 4, 5, 6, 7];
+        // Two segments with an invalid padding-only tail.
+        let first = [1, 1, 2, 3, 4, 5, 6, 7];
+        assert!(
+            server
+                .process(
+                    &first,
+                    &mut od,
+                    &mut resp,
+                    &mut events,
+                    NmtState::PreOperational,
+                    1
+                )
+                .is_err()
+        );
+        let segment = [0x82, 0, 0, 0, 0, 0, 0, 0];
         server
             .process(
                 &segment,
@@ -1995,7 +2036,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp[0], (5 << 5) | 0x02);
 
-        // n_unused=7 is invalid for block download; only 0..=6 can be valid.
+        // n_unused=7 is only valid for an empty block download.
         let end_req = [0xC1 | (7 << 2), 0, 0, 0, 0, 0, 0, 0];
         server
             .process(
@@ -2016,6 +2057,37 @@ mod tests {
 
         // The malformed end frame must not silently truncate and write data.
         assert_eq!(od.long_data, [0xAA; 20]);
+    }
+
+    #[test]
+    fn block_download_can_clear_a_variable_length_object() {
+        let mut server = SdoServer::new();
+        let mut od = TestOd::new();
+        let mut response = [0; 8];
+        let mut events: Deque<OdEvent, 1> = Deque::new();
+        od.big_data_len = 2;
+
+        for (now, (bytes, expected)) in [
+            ([0xC6, 2, 0x20, 0, 0, 0, 0, 0], 0xA4),
+            ([0x81, 0, 0, 0, 0, 0, 0, 0], 0xA2),
+            ([0xDD, 0, 0, 0, 0, 0, 0, 0], 0xA1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            server
+                .process(
+                    &bytes,
+                    &mut od,
+                    &mut response,
+                    &mut events,
+                    NmtState::Operational,
+                    now as u64,
+                )
+                .unwrap();
+            assert_eq!(response[0], expected);
+        }
+        assert_eq!(od.big_data_len, 0);
     }
 
     #[test]

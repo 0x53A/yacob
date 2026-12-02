@@ -97,7 +97,8 @@ fn generate_parts(
     }
 
     for pdo in mapped_pdos {
-        let mappings = resolve_pdo_mappings(pdo, &flat);
+        let mappings = resolve_pdo_mappings(pdo, &flat)
+            .map_err(|error| syn::Error::new(od.name.span(), error).to_compile_error())?;
         match generate_pdo(vis, name, pdo, &mappings, &flat, &node_id_raw) {
             Ok((payload, generated_methods)) => {
                 payload_types.push(payload);
@@ -440,7 +441,7 @@ fn wire_bits(var: &VarDef) -> Result<usize, String> {
         "u16" | "i16" => Ok(16),
         "u24" | "i24" => Ok(24),
         "u32" | "i32" | "f32" => Ok(32),
-        "f64" => Ok(64),
+        "u64" | "i64" | "f64" => Ok(64),
         _ => Err(format!("PDO codec does not support mapped type `{ty}`")),
     }
 }
@@ -456,6 +457,8 @@ fn rust_type(var: &VarDef) -> Result<TokenStream, String> {
         "i16" => quote! { i16 },
         "i24" | "i32" => quote! { i32 },
         "f32" => quote! { f32 },
+        "u64" => quote! { u64 },
+        "i64" => quote! { i64 },
         "f64" => quote! { f64 },
         _ => return Err(format!("PDO codec does not support mapped type `{ty}`")),
     })
@@ -488,7 +491,7 @@ fn decode_field(field: &MappedField<'_>) -> TokenStream {
         "bool" | "u8" | "i8" => 1,
         "u16" | "i16" => 2,
         "u24" | "i24" | "u32" | "i32" | "f32" => 4,
-        "f64" => 8,
+        "u64" | "i64" | "f64" => 8,
         _ => unreachable!(),
     };
     let value = match ty.as_str() {
@@ -505,6 +508,11 @@ fn decode_field(field: &MappedField<'_>) -> TokenStream {
         }},
         "i32" => quote! {{ canopen_core::pdo::sign_extend_pdo_bits(&mut object_data, #bits); i32::from_le_bytes(object_data) }},
         "f32" => quote! { f32::from_le_bytes(object_data) },
+        "u64" => quote! { u64::from_le_bytes(object_data) },
+        "i64" => quote! {{
+            canopen_core::pdo::sign_extend_pdo_bits(&mut object_data, #bits);
+            i64::from_le_bytes(object_data)
+        }},
         "f64" => quote! { f64::from_le_bytes(object_data) },
         _ => unreachable!(),
     };
@@ -570,6 +578,27 @@ mod tests {
                     }]
                 })
                 .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn integer_64_pdo_codecs_generate_and_include_padding_in_length_check() {
+        for ty in ["i64", "u64"].map(|name| syn::parse_str::<syn::Ident>(name).unwrap()) {
+            let mut definition = pdo(PdoDirection::Tpdo, 1, None, Some(64));
+            let od = test_od(vec![definition.clone()], ty.clone());
+            generate_parts(&od, quote!(self.node_id.raw()))
+                .expect("64-bit integer should fit a PDO");
+
+            definition.mappings.push(PdoMappingDef {
+                field_name: parse_quote!(_dummy),
+                bit_length: Some(1),
+                raw_mapping: Some(0x0001_0001),
+            });
+            let od = test_od(vec![definition], ty);
+            let Err(error) = generate_parts(&od, quote!(self.node_id.raw())) else {
+                panic!("65-bit PDO unexpectedly generated a codec");
+            };
+            assert!(error.to_string().contains("maps 65 bits"));
         }
     }
 

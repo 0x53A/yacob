@@ -98,7 +98,10 @@ fn flatten_for_eds(entries: &[OdEntry]) -> Vec<FlatEdsEntry> {
 }
 
 /// Generate EDS file content from an OdDefinition.
-pub fn generate_eds(od: &OdDefinition) -> String {
+pub fn generate_eds(
+    od: &OdDefinition,
+    all_mappings: &[Vec<crate::codegen::ResolvedMapping>],
+) -> String {
     let flat = flatten_for_eds(&od.entries);
     let mut out = String::new();
 
@@ -282,10 +285,8 @@ pub fn generate_eds(od: &OdDefinition) -> String {
         }
     }
 
-    let flat_entries = crate::codegen::flatten(&od.entries);
-    for pdo in &od.pdos {
-        let mappings = crate::codegen::resolve_pdo_mappings(pdo, &flat_entries);
-        write_pdo_eds(&mut out, pdo, &mappings);
+    for (pdo, mappings) in od.pdos.iter().zip(all_mappings) {
+        write_pdo_eds(&mut out, pdo, mappings);
     }
 
     for s in &od.sdo_servers {
@@ -384,6 +385,21 @@ fn eds_default(var: &VarDef) -> String {
         }
     }
     if ty == "f32" || ty == "f64" {
+        if let syn::Expr::Call(call) = expr {
+            if let syn::Expr::Path(function) = &*call.func {
+                let segments = &function.path.segments;
+                if function.qself.is_none()
+                    && segments.len() == 2
+                    && segments[0].ident == ty
+                    && segments[1].ident == "from_bits"
+                    && call.args.len() == 1
+                {
+                    if let Some(bits) = call.args.first().and_then(eval_int) {
+                        return format!("0x{bits:X}");
+                    }
+                }
+            }
+        }
         if let Some(v) = eval_float(expr) {
             return format!("{v}");
         }
@@ -651,7 +667,7 @@ fn write_pdo_mapping_eds(
 /// absolute). The file is only rewritten when its content changes, so
 /// repeated expansions (rust-analyzer, incremental builds) do not touch it.
 /// Failure is a compile error: the attribute explicitly asks for the file.
-pub fn export_eds_file(od: &OdDefinition, path: &str) -> Result<(), String> {
+pub fn export_eds_file(eds: &str, path: &str) -> Result<(), String> {
     let path = std::path::Path::new(path);
     let full_path = if path.is_absolute() {
         path.to_path_buf()
@@ -661,7 +677,6 @@ pub fn export_eds_file(od: &OdDefinition, path: &str) -> Result<(), String> {
         })?;
         std::path::Path::new(&manifest_dir).join(path)
     };
-    let eds = generate_eds(od);
     if std::fs::read_to_string(&full_path).is_ok_and(|current| current == eds) {
         return Ok(());
     }

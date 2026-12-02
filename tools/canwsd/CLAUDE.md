@@ -71,7 +71,7 @@ out-of-range standard IDs before a bridge or client can mask them.
 
 ```sh
 cargo build
-cargo run -- expose --listen 0.0.0.0:8080 can0 can_arm:arm
+cargo run -- expose can0 can_arm:arm
 cargo run -- list http://127.0.0.1:8080
 cargo run -- list --json http://127.0.0.1:8080
 cargo run -- attach --remote ws://remote:8080/api/networks/arm canwsd0
@@ -83,3 +83,11 @@ cargo run -- attach --remote ws://remote:8080/api/networks/arm canwsd0
 - axum (HTTP + WS)
 - socketcan (Linux CAN)
 - tokio (async runtime)
+
+
+`expose` defaults to `127.0.0.1:8080`. For browser clients, pass
+`--allow-origin https://monitor.example` for each permitted page origin.
+Native clients can connect without an Origin header. For authenticated remote
+access, keep the loopback bind and put an authenticated reverse proxy in front
+of it. The server admits up to 32 WebSocket clients, and each client can
+install up to 512 CAN filters.

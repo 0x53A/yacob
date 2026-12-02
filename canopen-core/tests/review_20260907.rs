@@ -604,7 +604,7 @@ fn reset_tick_does_not_emit_a_periodic_heartbeat_as_a_second_bootup() {
         node.process(&mut can, &clock);
         assert_eq!(can.tx.iter().filter(|f| f.raw_id() == 0x701).count(), 1);
         assert_eq!(can.tx[0].data(), &[0]);
-        assert!(can.tx.iter().any(|f| f.raw_id() == 0x81));
+        assert_eq!(can.tx.len(), 1, "pending EMCY must not survive reset");
         clock.0.set(2_000);
         node.process(&mut can, &clock);
         assert_eq!(can.tx.last().unwrap().data(), &[127]);
@@ -781,7 +781,7 @@ fn mapping_activation_rejects_missing_ineligible_and_wrong_direction_objects() {
         } else {
             0x2003_0008
         };
-        for descriptor in [0xffff_0008u32, 0x2000_0108, 0x2001_0008, wrong_direction] {
+        for descriptor in [0xffff_0008u32, 0x2000_0108, 0x2001_0008, 0x2000_0009, 0x2000_0000, wrong_direction] {
             let mut od = MappingReviewOd::new();
             od.write(map_index, 0, &[0]).unwrap();
             od.write(map_index, 1, &descriptor.to_le_bytes()).unwrap();
@@ -795,6 +795,13 @@ fn mapping_activation_rejects_missing_ineligible_and_wrong_direction_objects() {
             let mut can = RefusingCan::default();
             let clock = TestClock(Cell::new(0));
             node.process(&mut can, &clock);
+            can.tx.clear();
+            let comm_index = map_index - 0x200;
+            let id_upper = if map_index == 0x1600 { 2 } else { 1 };
+            let id_lower = if map_index == 0x1600 { 1 } else { 0x81 };
+            queue_sdo(&mut can, [0x23, comm_index as u8, (comm_index >> 8) as u8, 1, id_lower, id_upper, 0, 0x80]);
+            node.process(&mut can, &clock);
+            assert_eq!(can.tx.last().unwrap().data()[0], 0x60);
             can.tx.clear();
             queue_sdo(
                 &mut can,

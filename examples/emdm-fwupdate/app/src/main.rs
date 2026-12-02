@@ -146,7 +146,7 @@ async fn main(spawner: Spawner) {
                         AppOdChange::EnterUpdate(_) => {
                             // `check_write` already rejected every value but
                             // the magic, so reaching here means it matched.
-                            enter_update(&mut nvm);
+                            enter_update(&mut nvm).await;
                         }
                     }
                 }
@@ -171,7 +171,7 @@ async fn main(spawner: Spawner) {
 }
 
 /// Record the one-shot update request and reset into the bootloader.
-fn enter_update(nvm: &mut Nvm<'_>) {
+async fn enter_update(nvm: &mut Nvm<'_>) {
     let (meta, _) = fw::load_meta();
     let request = meta.next(|r| r.update_requested = true);
     match fw::append_meta(nvm, &request) {
@@ -179,7 +179,7 @@ fn enter_update(nvm: &mut Nvm<'_>) {
             info!("update requested (meta seq={}), resetting", request.seq);
             // Give the SDO response a chance to leave the controller before
             // the core disappears out from under it.
-            cortex_m::asm::delay(170_000 * 20);
+            Timer::after_millis(20).await;
             SCB::sys_reset();
         }
         Err(e) => warn!("could not record the update request: {:?}", e),

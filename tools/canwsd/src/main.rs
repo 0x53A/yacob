@@ -3,9 +3,9 @@ mod drop_buffer;
 mod socketcan_wire;
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State, WebSocketUpgrade},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::ORIGIN},
     response::Html,
     response::IntoResponse,
     routing::get,
@@ -26,6 +26,15 @@ use tokio_tungstenite::tungstenite::Message;
 use bridge::BridgeHub;
 use drop_buffer::{BufferEvent, DropBuffer};
 use socketcan_wire::can_frame_from_wire;
+
+const MAX_CLIENTS: usize = 32;
+const MAX_CLIENT_MESSAGE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone)]
+struct UpgradePolicy {
+    allowed_origins: Arc<[String]>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
 
 const ATTACH_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,8 +58,12 @@ enum Command {
 #[derive(Parser)]
 struct ExposeArgs {
     /// TCP listen address
-    #[arg(short, long, default_value = "0.0.0.0:8080")]
+    #[arg(short, long, default_value = "127.0.0.1:8080")]
     listen: String,
+
+    /// Allow WebSocket upgrades from this browser origin. Repeat for multiple origins.
+    #[arg(long)]
+    allow_origin: Vec<String>,
 
     /// CAN interfaces to expose. Use socketcan_name:alias to rename
     /// (e.g. can_arm:arm). Without alias, the socketcan name is used as-is.
@@ -134,21 +147,39 @@ async fn ws_handler(
     Path(name): Path<String>,
     Query(params): Query<WsParams>,
     State(hub): State<Arc<BridgeHub>>,
+    Extension(policy): Extension<UpgradePolicy>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     let Some(can_name) = hub.resolve(&name) else {
         return (StatusCode::NOT_FOUND, format!("unknown network: {name}")).into_response();
     };
 
+    let mut origins = headers.get_all(ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some()
+            || !policy
+                .allowed_origins
+                .iter()
+                .any(|allowed| origin == allowed.as_str())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
     let initial_filter = match params.filter.as_deref() {
         Some(filter) => match canwsd_proto::filter::parse_filter_param(filter) {
-            Ok(filter) => Some(filter),
+            Ok(filter) if filter.len() <= bridge::MAX_FILTERS => Some(filter),
+            Ok(_) => return (StatusCode::BAD_REQUEST, "too many CAN filters").into_response(),
             Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
         },
         None => None,
     };
     let want_errors = matches!(params.errors.as_deref(), Some("1" | "true"));
 
+    let Ok(permit) = policy.slots.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let client_id = bridge::next_client_id();
     let log_name = if can_name == name {
         format!("{name}: client {client_id}")
@@ -156,7 +187,7 @@ async fn ws_handler(
         format!("{can_name} (as {name}): client {client_id}")
     };
 
-    let (sock, userspace_filter) = match bridge::open_client_socket(
+    let sock = match bridge::open_client_socket(
         can_name,
         initial_filter.as_deref(),
         want_errors,
@@ -173,10 +204,13 @@ async fn ws_handler(
         }
     };
 
-    ws.on_upgrade(move |socket| {
-        bridge::run_client(socket, sock, log_name, initial_filter, userspace_filter)
-    })
-    .into_response()
+    ws.max_message_size(MAX_CLIENT_MESSAGE_BYTES)
+        .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            bridge::run_client(socket, sock, log_name, initial_filter).await;
+        })
+        .into_response()
 }
 
 async fn expose(args: ExposeArgs) -> Result<(), String> {
@@ -205,7 +239,11 @@ async fn expose(args: ExposeArgs) -> Result<(), String> {
         .route("/", get(index))
         .route(NETWORKS_PATH, get(list_networks))
         .route(NETWORK_WS_ROUTE, get(ws_handler))
-        .with_state(hub);
+        .with_state(hub)
+        .layer(Extension(UpgradePolicy {
+            allowed_origins: args.allow_origin.into(),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CLIENTS)),
+        }));
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await

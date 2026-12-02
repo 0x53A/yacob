@@ -97,6 +97,11 @@ impl LssSlave {
         self.node_id
     }
 
+    pub(crate) fn reset_selection(&mut self) {
+        self.mode = LssMode::Waiting;
+        self.selective_step = 0;
+    }
+
     /// Take the next pending event for the application.
     pub fn take_event(&mut self) -> Option<LssEvent> {
         self.pending_event.take()

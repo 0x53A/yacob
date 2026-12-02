@@ -679,10 +679,18 @@ class TestPdoMapping:
         # Remap RPDO5 (0x1604) from output3 (0x6201:1 u16) to output1
         # (0x6200:1 u8) using the unlock protocol, then verify data lands
         # in the newly mapped object.
+        with pytest.raises(canopen.SdoAbortedError) as abort:
+            node.sdo.download(0x1604, 0, bytes([0]))
+        assert abort.value.code == 0x08000022
+        with pytest.raises(canopen.SdoAbortedError) as abort:
+            node.sdo.download(0x1604, 1, struct.pack("<I", 0x62000108))
+        assert abort.value.code == 0x08000022
+        node.sdo.download(0x1404, 1, struct.pack("<I", 0x80000231))
         node.sdo.download(0x1604, 0, bytes([0]))                      # unlock
         node.sdo.download(0x1604, 1, struct.pack("<I", 0x62000108))   # output1
         node.sdo.download(0x1604, 0, bytes([1]))                      # relock
 
+        node.sdo.download(0x1404, 1, struct.pack("<I", 0x231))
         node.nmt.state = "OPERATIONAL"
         time.sleep(0.2)
 
@@ -697,12 +705,14 @@ class TestPdoMapping:
 
     def test_remap_rpdo_with_more_than_eight_bit_mappings(self, network, node):
         """A runtime resync must retain all 64 supported mapping entries."""
+        node.sdo.download(0x1404, 1, struct.pack("<I", 0x80000231))
         node.sdo.download(0x1604, 0, bytes([0]))
         for subindex in range(1, 10):
             mapping = (0x6300 << 16) | (subindex << 8) | 1
             node.sdo.download(0x1604, subindex, struct.pack("<I", mapping))
         node.sdo.download(0x1604, 0, bytes([9]))
 
+        node.sdo.download(0x1404, 1, struct.pack("<I", 0x231))
         node.nmt.state = "OPERATIONAL"
         time.sleep(0.2)
 

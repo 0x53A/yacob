@@ -99,14 +99,13 @@ impl<const TPDO: usize, const RPDO: usize, const SDO: usize> NodeConfig<TPDO, RP
 
 /// A CANopen node. Ties together NMT, SDO server, PDO engines, and heartbeat.
 ///
-/// Generic over the object dictionary type, PDO counts, event queue size, and dirty set size.
+/// Generic over the object dictionary type, PDO counts, and event queue size.
 pub struct Node<
     OD: ObjectDictionary,
     const TPDO: usize = 4,
     const RPDO: usize = 4,
     const SDO: usize = 0,
     const EVT_QUEUE: usize = 16,
-    const DIRTY_SET: usize = 8,
 > {
     node_id: NodeId,
     od: OD,
@@ -144,7 +143,6 @@ pub struct Node<
     booted: bool,
     auto_start: bool,
     event_queue: Deque<OdEvent, EVT_QUEUE>,
-    dirty_set: Vec<(u16, u8), DIRTY_SET>,
     event_overflow_count: u32,
     reset_event: Option<ResetType>,
     #[cfg(feature = "embassy")]
@@ -255,13 +253,12 @@ fn pdo_od_offset(od_number: u16, slot: usize) -> u16 {
 }
 
 impl<
-        OD: ObjectDictionary,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     pub fn new(config: NodeConfig<TPDO, RPDO, SDO>, od: OD) -> Self {
         let extra_sdo_rx = config.sdo_servers.map(|s| s.cob_rx);
@@ -291,7 +288,6 @@ impl<
             booted: false,
             auto_start: config.auto_start,
             event_queue: Deque::new(),
-            dirty_set: Vec::new(),
             event_overflow_count: 0,
             reset_event: None,
             #[cfg(feature = "embassy")]
@@ -630,7 +626,7 @@ impl<
         self.sync_tpdo_last_attempt_us = None;
         self.rpdo.discard_pending();
         self.rpdo.reset_deadline_monitoring();
-        self.dirty_set.clear();
+
         self.tpdo.reset_communication_state();
     }
 
@@ -641,7 +637,7 @@ impl<
         self.rpdo.discard_pending();
         self.tpdo.discard_sync_events();
         self.tpdo.discard_async_events();
-        self.dirty_set.clear();
+
         self.sync_window.reset();
         self.pending_sync_tpdo.clear();
         self.sync_tpdo_last_attempt_us = None;
@@ -680,19 +676,30 @@ impl<
     /// Writing it back makes SDO reads of 0x1400/0x1800 sub 1 return the real
     /// COB-ID and makes `sync_pdo_from_od` idempotent across resets.
     fn write_pdo_cob_ids_to_od(&mut self) {
-        for n in 0..TPDO {
-            if let Some(config) = self.tpdo.config_slot(n) {
-                let off = pdo_od_offset(config.od_number, n);
-                let raw = config.cob_id as u32 | if config.enabled { 0 } else { 0x8000_0000 };
-                let _ = self.od.write(0x1800 + off, 1, &raw.to_le_bytes());
-            }
-        }
-        for n in 0..RPDO {
-            if let Some(config) = self.rpdo.config_slot(n) {
-                let off = pdo_od_offset(config.od_number, n);
-                let raw = config.cob_id as u32 | if config.enabled { 0 } else { 0x8000_0000 };
-                let _ = self.od.write(0x1400 + off, 1, &raw.to_le_bytes());
-            }
+        let tpdo = (0..TPDO).filter_map(|slot| {
+            let config = self.tpdo.config_slot(slot)?;
+            Some((
+                0x1800 + pdo_od_offset(config.od_number, slot),
+                config.cob_id,
+                config.enabled,
+            ))
+        });
+        let rpdo = (0..RPDO).filter_map(|slot| {
+            let config = self.rpdo.config_slot(slot)?;
+            Some((
+                0x1400 + pdo_od_offset(config.od_number, slot),
+                config.cob_id,
+                config.enabled,
+            ))
+        });
+        for (index, cob_id, enabled) in tpdo.chain(rpdo) {
+            let mut previous = [0; 4];
+            let rtr_flag = match self.od.read(index, 1, &mut previous) {
+                Ok(4) => u32::from_le_bytes(previous) & 0x4000_0000,
+                _ => 0,
+            };
+            let raw = u32::from(cob_id) | rtr_flag | if enabled { 0 } else { 0x8000_0000 };
+            let _ = self.od.write(index, 1, &raw.to_le_bytes());
         }
     }
 
@@ -726,9 +733,7 @@ impl<
     /// Returns a guard that provides mutable access to the OD.
     ///
     /// When the guard is dropped, any TPDO-mapped fields that changed are
-    /// automatically marked dirty (triggering event-driven TPDOs on the next
-    /// `process()` call). If the embassy feature is enabled and an event signal
-    /// is set, it is also signaled.
+    /// automatically latched for the next eligible event-driven TPDO.
     ///
     /// For batch updates, bind the guard to avoid repeated snapshots:
     /// ```ignore
@@ -738,11 +743,8 @@ impl<
     ///     od.echo_out = 42;
     /// } // single diff, notifies both
     /// ```
-    pub fn od_mut(&mut self) -> OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
-    where
-        OD: Clone,
-    {
-        let snapshot = self.od.clone();
+    pub fn od_mut(&mut self) -> OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE> {
+        let snapshot = core::array::from_fn(|slot| self.tpdo.event_payload(slot, &self.od));
         OdGuard {
             node: self,
             snapshot,
@@ -787,7 +789,7 @@ impl<
         }
     }
 
-    /// Clear error register bits. If all errors are cleared, sends an
+    /// Clear error register bits. A change queues an
     /// "error reset" EMCY frame (code 0x0000) under the same transmission
     /// conditions as [`set_error`](Self::set_error).
     pub fn clear_error(&mut self, register_bits: u8) {
@@ -945,16 +947,26 @@ impl<
     /// Use `ResetApplication` for a full reset (e.g., after firmware update) or
     /// `ResetCommunication` to re-initialize only communication parameters.
     pub fn request_reset(&mut self, reset_type: ResetType) {
+        self.nmt.reset();
+        self.apply_reset(reset_type);
+    }
+
+    fn apply_reset(&mut self, reset_type: ResetType) {
         self.reset_event = Some(reset_type);
         self.booted = false;
         self.abort_all_sdo_transfers();
         self.sync_pdo_from_od();
         self.sync_heartbeat_from_od(false);
         self.reset_sync_state();
-        match reset_type {
-            ResetType::Application | ResetType::Communication => {
-                self.nmt.reset();
-            }
+        let clear_errors = matches!(reset_type, ResetType::Application);
+        self.emcy.reset(clear_errors);
+        if clear_errors {
+            self.od.store_error_register(0);
+        }
+        self.lss.reset_selection();
+        #[cfg(feature = "embassy")]
+        if let Some(signal) = self.event_signal {
+            signal.signal(());
         }
     }
 
@@ -975,21 +987,10 @@ impl<
     /// synchronous acyclic TPDO (type 0) latches the event and sends at the
     /// next SYNC. Synchronous cyclic TPDOs (types 1..=240) ignore it.
     pub fn notify_changed(&mut self, index: u16, subindex: u8) {
-        // The per-TPDO latch is authoritative. The address set remains as a
-        // compatibility/input surface for the PDO engine, but exhausting its
-        // bounded capacity must not lose a transmission trigger.
         self.tpdo.notify_changed(index, subindex);
-        if !self
-            .dirty_set
-            .iter()
-            .any(|&(i, s)| i == index && s == subindex)
-        {
-            let _ = self.dirty_set.push((index, subindex));
-        }
     }
 
-    /// Set an async event signal. When the protocol stack modifies an OD entry,
-    /// the signal is woken so an async task can react without polling.
+    /// Set a signal for protocol events and resets.
     ///
     /// The signal should live in a `static` so it can be awaited from a separate
     /// async task:
@@ -1044,13 +1045,6 @@ impl<
                     .process_command(NmtCommand::StartRemoteNode, 0, self.node_id);
             }
         }
-
-        // Latch application events for synchronous acyclic TPDOs before any
-        // SYNC in this cycle is consumed. `dirty_set` is cleared at the end of
-        // every cycle, but the SYNC that should carry an event is usually in a
-        // later one — without the latch the trigger would only ever survive
-        // when the change and the pulse landed in the same call.
-        self.tpdo.latch_sync_events(&self.dirty_set);
 
         // Expire stale SDO work before accepting requests. Retry only after RX,
         // so a queued NMT reset/client abort can cancel it before handoff.
@@ -1185,11 +1179,8 @@ impl<
         // TPDO event timers + dirty-triggered sends (only in Operational)
         if self.nmt.state() == NmtState::Operational {
             self.tpdo
-                .poll_with(&self.od, now, &self.dirty_set, |frame| {
-                    transport.transmit(frame).is_ok()
-                });
+                .poll_with(&self.od, now, |frame| transport.transmit(frame).is_ok());
         }
-        self.dirty_set.clear();
 
         // Wake async waiters if events are pending
         #[cfg(feature = "embassy")]
@@ -1528,21 +1519,9 @@ impl<
                 if let Some(cmd) = NmtCommand::from_byte(data[0]) {
                     let transition = self.nmt.process_command(cmd, data[1], self.node_id);
                     match transition {
-                        NmtTransition::ResetApplication => {
-                            self.reset_event = Some(ResetType::Application);
-                            self.booted = false;
-                            self.abort_all_sdo_transfers();
-                            self.sync_pdo_from_od();
-                            self.sync_heartbeat_from_od(false);
-                            self.reset_sync_state();
-                        }
+                        NmtTransition::ResetApplication => self.apply_reset(ResetType::Application),
                         NmtTransition::ResetCommunication => {
-                            self.reset_event = Some(ResetType::Communication);
-                            self.booted = false;
-                            self.abort_all_sdo_transfers();
-                            self.sync_pdo_from_od();
-                            self.sync_heartbeat_from_od(false);
-                            self.reset_sync_state();
+                            self.apply_reset(ResetType::Communication)
                         }
                         NmtTransition::StateChanged
                             if self.nmt.state() != NmtState::Operational =>
@@ -1605,31 +1584,27 @@ impl<
 
 /// RAII guard for mutable OD access with automatic change detection.
 ///
-/// On drop, diffs TPDO-mapped fields against a snapshot taken at creation.
-/// Changed fields are added to the node's dirty set, triggering event-driven
-/// TPDOs on the next `process()` call. Also fires the embassy event signal
-/// if set.
+/// On drop, compares the mapped payload of each event-driven TPDO with its
+/// original payload and latches an event for each changed PDO.
 pub struct OdGuard<
     'a,
-    OD: ObjectDictionary + Clone,
+    OD: ObjectDictionary,
     const TPDO: usize,
     const RPDO: usize,
     const SDO: usize,
     const EVT_QUEUE: usize,
-    const DIRTY_SET: usize,
 > {
-    node: &'a mut Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>,
-    snapshot: OD,
+    node: &'a mut Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>,
+    snapshot: [Option<u64>; TPDO],
 }
 
 impl<
-        OD: ObjectDictionary + Clone,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > core::ops::Deref for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> core::ops::Deref for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     type Target = OD;
     fn deref(&self) -> &OD {
@@ -1638,13 +1613,12 @@ impl<
 }
 
 impl<
-        OD: ObjectDictionary + Clone,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > core::ops::DerefMut for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> core::ops::DerefMut for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     fn deref_mut(&mut self) -> &mut OD {
         &mut self.node.od
@@ -1652,59 +1626,19 @@ impl<
 }
 
 impl<
-        OD: ObjectDictionary + Clone,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > Drop for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> Drop for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     fn drop(&mut self) {
-        // Coalesce changes directly per TPDO. This is the behavior we need on
-        // drop, and unlike collecting addresses in a fixed scratch array it
-        // covers every valid mapping count and every declared TPDO.
-        let mut changed_tpdos = [false; TPDO];
-
-        for (slot, changed) in changed_tpdos.iter_mut().enumerate() {
-            if let Some(config) = self.node.tpdo.config_slot(slot) {
-                for mapping in config.mappings.iter() {
-                    let mut old = [0u8; 8];
-                    let mut new = [0u8; 8];
-                    let old_len = self
-                        .snapshot
-                        .read(mapping.index, mapping.subindex, &mut old)
-                        .unwrap_or(0);
-                    let new_len = self
-                        .node
-                        .od
-                        .read(mapping.index, mapping.subindex, &mut new)
-                        .unwrap_or(0);
-                    if old_len != new_len || old[..old_len] != new[..new_len] {
-                        *changed = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut any_changed = false;
-        for (slot, changed) in changed_tpdos.into_iter().enumerate() {
-            if changed {
+        for (slot, previous) in self.snapshot.iter().enumerate() {
+            if self.node.tpdo.event_payload(slot, &self.node.od) != *previous {
                 self.node.tpdo.latch_slot_event(slot);
-                any_changed = true;
             }
         }
-
-        // Wake async waiters so process() runs sooner
-        #[cfg(feature = "embassy")]
-        if any_changed {
-            if let Some(signal) = self.node.event_signal {
-                signal.signal(());
-            }
-        }
-
-        let _ = any_changed; // suppress unused warning when embassy feature is off
     }
 }
 
@@ -1731,24 +1665,22 @@ pub struct SharedNode<
     const RPDO: usize = 4,
     const SDO: usize = 0,
     const EVT_QUEUE: usize = 16,
-    const DIRTY_SET: usize = 8,
 > {
     inner: embassy_sync::blocking_mutex::Mutex<
         embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-        core::cell::RefCell<Option<Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>>>,
+        core::cell::RefCell<Option<Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>>>,
     >,
     event_signal: OdEventSignal,
 }
 
 #[cfg(feature = "embassy")]
 impl<
-        OD: ObjectDictionary,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > SharedNode<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> SharedNode<OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     pub const fn new() -> Self {
         Self {
@@ -1762,19 +1694,16 @@ impl<
     /// `SharedNode` installs its internal OD event signal before storing the
     /// node, so application code can await [`wait_for_change`](Self::wait_for_change)
     /// without wiring a separate static signal by hand.
-    pub fn init(&'static self, mut node: Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>) {
+    pub fn init(&'static self, mut node: Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>) {
         node.set_event_signal(&self.event_signal);
         self.inner.lock(|cell| {
             cell.borrow_mut().replace(node);
         });
     }
 
-    /// Wait until the node signals that OD-related work may be available.
+    /// Wait for a notification that the node has protocol events or a reset.
     ///
-    /// This is a wake signal, not a queue. Drain changes with
-    /// [`Node::next_change`] after this returns. It can also wake for
-    /// application-side `od_mut()` changes so the protocol task can process
-    /// event-driven TPDOs promptly.
+    /// Drain the event queues and call [`Node::take_reset_event`] after waking.
     pub async fn wait_for_change(&'static self) {
         self.event_signal.wait().await;
     }
@@ -1783,10 +1712,7 @@ impl<
     /// keep it short).
     ///
     /// Panics if called before [`init`](Self::init).
-    pub fn with<R>(
-        &self,
-        f: impl FnOnce(&mut Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>) -> R,
-    ) -> R {
+    pub fn with<R>(&self, f: impl FnOnce(&mut Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>) -> R) -> R {
         self.inner.lock(|cell| {
             let mut borrow = cell.borrow_mut();
             let node = borrow
@@ -1799,13 +1725,12 @@ impl<
 
 #[cfg(feature = "embassy")]
 impl<
-        OD: ObjectDictionary,
-        const TPDO: usize,
-        const RPDO: usize,
-        const SDO: usize,
-        const EVT_QUEUE: usize,
-        const DIRTY_SET: usize,
-    > Default for SharedNode<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>
+    OD: ObjectDictionary,
+    const TPDO: usize,
+    const RPDO: usize,
+    const SDO: usize,
+    const EVT_QUEUE: usize,
+> Default for SharedNode<OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     fn default() -> Self {
         Self::new()
@@ -2073,10 +1998,7 @@ mod tests {
         }
     }
 
-    fn make_event_node_with_dirty<const DIRTY_SET: usize>() -> (
-        Node<EventTestOd, 1, 1, 0, 16, DIRTY_SET>,
-        MailboxTransport<32, 32>,
-    ) {
+    fn make_event_node() -> (Node<EventTestOd, 1, 1>, MailboxTransport<32, 32>) {
         let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
         rpdo_mappings
             .push(PdoMapping {
@@ -2132,7 +2054,7 @@ mod tests {
             output2: 0,
             input1: 0,
         };
-        let mut node: Node<EventTestOd, 1, 1, 0, 16, DIRTY_SET> = Node::new(config, od);
+        let mut node: Node<EventTestOd, 1, 1, 0, 16> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
         // Boot + auto-start
@@ -2144,8 +2066,27 @@ mod tests {
         (node, transport)
     }
 
-    fn make_event_node() -> (Node<EventTestOd, 1, 1>, MailboxTransport<32, 32>) {
-        make_event_node_with_dirty::<8>()
+    #[test]
+    fn reset_discards_pending_emcy_and_clears_register_only_for_application_reset() {
+        use crate::emcy::error_register;
+
+        let (mut node, mut transport) = make_event_node();
+        node.set_error(0x3000, error_register::VOLTAGE, &[]);
+        let register = node.error_register();
+
+        transport
+            .store_received(NmtCommand::ResetCommunication.to_frame(1))
+            .unwrap();
+        node.process(&mut transport, &TestClock(1_000));
+        assert_eq!(node.take_reset_event(), Some(ResetType::Communication));
+        assert_eq!(node.error_register(), register);
+        node.process(&mut transport, &TestClock(2_000));
+        assert_eq!(transport.next_to_transmit().unwrap().raw_id(), 0x701);
+        assert!(transport.next_to_transmit().is_none());
+
+        node.request_reset(ResetType::Application);
+        assert_eq!(node.take_reset_event(), Some(ResetType::Application));
+        assert_eq!(node.error_register(), 0);
     }
 
     #[test]
@@ -2523,7 +2464,7 @@ mod tests {
             input1: 0,
         };
         // EVT_QUEUE = 2, so two RPDO events will fill it, then SDO will overflow
-        let mut node: Node<EventTestOd, 1, 1, 0, 2, 8> = Node::new(config, od);
+        let mut node: Node<EventTestOd, 1, 1, 0, 2> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
         node.process(&mut transport, &TestClock(0));
@@ -2592,7 +2533,7 @@ mod tests {
             output2: 0,
             input1: 0,
         };
-        let mut node: Node<EventTestOd, 1, 1, 0, 1, 8> = Node::new(config, od);
+        let mut node: Node<EventTestOd, 1, 1, 0, 1> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
         node.process(&mut transport, &TestClock(0));
@@ -2671,27 +2612,21 @@ mod tests {
         node.process(&mut transport, &TestClock(0));
         while transport.next_to_transmit().is_some() {}
 
-        // First notify: should send (elapsed since last_send=0 is 50ms, but last_send starts at 0)
+        // The first notification transmits before the inhibit interval has elapsed.
         node.od_mut().input1 = 0x11;
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(50_000)); // 50ms - less than 100ms inhibit
-                                                          // last_send_us[0] is 0, elapsed = 50ms < 100ms inhibit, should NOT send
-        assert!(transport.next_to_transmit().is_none());
-
-        // At 100ms, the original event should still be pending; no second
-        // notification is needed merely because inhibit time elapsed.
-        node.process(&mut transport, &TestClock(100_000));
+        node.process(&mut transport, &TestClock(50_000));
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.data()[0], 0x11);
 
         // Immediately after, within inhibit time, should not send
         node.od_mut().input1 = 0x22;
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(150_000)); // 50ms after last send
+        node.process(&mut transport, &TestClock(100_000)); // 50ms after last send
         assert!(transport.next_to_transmit().is_none());
 
         // The coalesced event samples the newest value when inhibit expires.
-        node.process(&mut transport, &TestClock(200_000));
+        node.process(&mut transport, &TestClock(150_000));
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.data()[0], 0x22);
     }
@@ -2762,8 +2697,8 @@ mod tests {
     }
 
     #[test]
-    fn od_guard_tpdo_trigger_does_not_depend_on_dirty_address_capacity() {
-        let (mut node, mut transport) = make_event_node_with_dirty::<0>();
+    fn od_guard_latches_tpdo_trigger() {
+        let (mut node, mut transport) = make_event_node();
 
         {
             let mut od = node.od_mut();

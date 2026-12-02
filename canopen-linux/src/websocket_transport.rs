@@ -168,7 +168,12 @@ impl WebSocketTransport {
                                 break;
                             };
                             match send_before_expiry(&mut ws_tx, queued, config.max_transmit_age).await {
-                                SendOutcome::Sent | SendOutcome::Expired => {}
+                                SendOutcome::Sent => {}
+                                SendOutcome::Expired => {
+                                    tx_rx.close();
+                                    let _ = close_before_timeout(&mut ws_tx, config.close_timeout).await;
+                                    break;
+                                }
                                 SendOutcome::Failed | SendOutcome::TimedOut => break,
                             }
                         }

@@ -308,6 +308,18 @@ fn parse_entry(input: ParseStream) -> Result<OdEntry> {
                 let count: usize = count_lit.base10_parse().map_err(|_| {
                     syn::Error::new(count_lit.span(), "expected array count (usize)")
                 })?;
+                if !(1..=254).contains(&count) {
+                    return Err(syn::Error::new(
+                        count_lit.span(),
+                        "array count must be in 1..=254",
+                    ));
+                }
+                if type_size(&element_type.to_string()).is_none() {
+                    return Err(syn::Error::new(
+                        element_type.span(),
+                        "array elements must have a supported fixed size",
+                    ));
+                }
                 input.parse::<Token![>]>()?;
 
                 input.parse::<Token![,]>()?;
@@ -983,6 +995,21 @@ impl OdDefinition {
             (0x1022, "the generated Store Format object".into()),
         ];
         for pdo in &self.pdos {
+            if let Some(spec) = pdo.cob_id {
+                let (raw, max_id) = match spec {
+                    CobIdSpec::Absolute(raw) => (raw, 0x7FF),
+                    CobIdSpec::NodeRelative(raw) => (raw, 0x7FE),
+                };
+                if raw & 0x3FFF_FFFF > max_id {
+                    return Err(syn::Error::new(
+                        self.name.span(),
+                        format!(
+                            "PDO {} has an unsupported standard CAN COB-ID: {raw:#010X}",
+                            pdo.number
+                        ),
+                    ));
+                }
+            }
             let (comm, map, label) = match pdo.direction {
                 PdoDirection::Tpdo => (0x1800, 0x1A00, "tpdo"),
                 PdoDirection::Rpdo => (0x1400, 0x1600, "rpdo"),
@@ -1075,6 +1102,18 @@ mod validation_tests {
             Ok(_) => panic!("accepted:\n{src}"),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn array_requires_a_supported_fixed_size_type_and_a_valid_count() {
+        for count in [0, 255, 256, 300] {
+            let source = format!("pub struct S {{ [0x2000] a: array<u32, {count}>, rw; }}");
+            assert!(error(&source).contains("1..=254"));
+        }
+        assert!(
+            error("pub struct S { [0x2000] a: array<visible_string, 4>, ro; }")
+                .contains("supported fixed size")
+        );
     }
 
     #[test]

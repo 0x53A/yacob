@@ -24,7 +24,7 @@ pub(crate) const FRAME_BUFFER: usize = 16384;
 /// CAN_RAW sockets accept at most this many kernel filters. The kernel filter
 /// is an optimization only — every failure path degrades to accept-all plus
 /// userspace filtering, never to over-filtering.
-const MAX_KERNEL_FILTERS: usize = 512;
+pub(crate) const MAX_FILTERS: usize = 512;
 /// WS keepalive: ping cadence and how long a client may stay silent (no pong,
 /// no traffic) before the connection is considered half-open and dropped.
 const PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -101,21 +101,19 @@ fn read_bitrate(interface: &str) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Open and configure the CAN socket for one client. Returns the socket and
-/// whether frames must additionally be filtered in userspace (kernel filter
-/// could not be applied exactly).
+/// Open and configure the CAN socket for one client.
 pub fn open_client_socket(
     can_name: &str,
     filter: Option<&[CanFilter]>,
     want_errors: bool,
     log_name: &str,
-) -> std::io::Result<(CanSocket, bool)> {
+) -> std::io::Result<CanSocket> {
     let sock = CanSocket::open(can_name)?;
-    let userspace_filter = apply_filter(&sock, filter, log_name);
+    apply_filter(&sock, filter, log_name);
     if want_errors && let Err(e) = sock.set_error_filter_accept_all() {
         log::warn!("{log_name}: failed to enable error frames: {e}");
     }
-    Ok((sock, userspace_filter))
+    Ok(sock)
 }
 
 /// Drains the CAN socket into the buffer so the kernel-side queue (only
@@ -142,7 +140,6 @@ pub async fn run_client(
     sock: CanSocket,
     log_name: String,
     mut filter: Option<Vec<CanFilter>>,
-    mut userspace_filter: bool,
 ) {
     log::info!("{log_name}: connected");
 
@@ -161,8 +158,8 @@ pub async fn run_client(
                 BufferEvent::Item(frame) => {
                     // Error frames are only delivered if this client enabled
                     // the error mask; they bypass id filters (kernel semantics).
+                    // Buffered frames may predate the current kernel filter.
                     let pass = frame.is_error()
-                        || !userspace_filter
                         || match &filter {
                             None => true,
                             Some(filters) => filters.iter().any(|flt| flt.matches(frame.id_word())),
@@ -238,6 +235,10 @@ pub async fn run_client(
                         }
                     },
                     ws::Message::Text(text) => match serde_json::from_str::<ClientCommand>(&text) {
+                        Ok(ClientCommand::SetFilter { filter }) if filter.len() > MAX_FILTERS => {
+                            log::warn!("{log_name}: too many CAN filters; disconnecting");
+                            break;
+                        }
                         Ok(cmd) => {
                             filter = match &cmd {
                                 ClientCommand::SetFilter { filter } => {
@@ -245,7 +246,7 @@ pub async fn run_client(
                                 }
                                 ClientCommand::ClearFilter => None,
                             };
-                            userspace_filter = apply_filter(&sock, filter.as_deref(), &log_name);
+                            apply_filter(&sock, filter.as_deref(), &log_name);
                         }
                         Err(e) => {
                             log::debug!("{log_name}: invalid client command: {e}");
@@ -298,45 +299,20 @@ where
     }
 }
 
-/// Apply a client filter to the socket's kernel filter. Returns whether
-/// frames must additionally be checked in userspace because the kernel could
-/// not be configured exactly (the kernel side is then accept-all).
-fn apply_filter(sock: &CanSocket, filter: Option<&[CanFilter]>, log_name: &str) -> bool {
-    match filter {
-        None => {
-            if let Err(e) = sock.set_filter_accept_all() {
-                log::warn!("{log_name}: failed to set accept-all filter: {e}");
-            }
-            false
-        }
-        Some([]) => {
-            if let Err(e) = sock.set_filter_drop_all() {
-                log::warn!("{log_name}: failed to set drop-all filter: {e}");
-                return true;
-            }
-            false
-        }
-        Some(filters) if filters.len() > MAX_KERNEL_FILTERS => {
-            log::info!(
-                "{log_name}: {} filters exceed the kernel limit ({MAX_KERNEL_FILTERS}); filtering in userspace",
-                filters.len()
-            );
-            let _ = sock.set_filter_accept_all();
-            true
-        }
+/// Apply the kernel prefilter. Delivery always checks the current client filter.
+fn apply_filter(sock: &CanSocket, filter: Option<&[CanFilter]>, log_name: &str) {
+    let result = match filter {
+        None => sock.set_filter_accept_all(),
+        Some([]) => sock.set_filter_drop_all(),
         Some(filters) => {
             let pairs: Vec<(u32, u32)> = filters.iter().map(|f| (f.id, f.mask)).collect();
-            match sock.set_filters(&pairs) {
-                Ok(()) => false,
-                Err(e) => {
-                    log::warn!(
-                        "{log_name}: failed to set {} kernel filters: {e}; falling back to accept-all",
-                        pairs.len()
-                    );
-                    let _ = sock.set_filter_accept_all();
-                    true
-                }
-            }
+            sock.set_filters(&pairs)
+        }
+    };
+    if let Err(error) = result {
+        log::warn!("{log_name}: failed to set kernel filter: {error}; falling back to accept-all");
+        if let Err(error) = sock.set_filter_accept_all() {
+            log::warn!("{log_name}: failed to set accept-all filter: {error}");
         }
     }
 }

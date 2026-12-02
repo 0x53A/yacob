@@ -35,6 +35,7 @@ object_dictionary! {
     pub struct NodeOd {
         [0x1000] device_type: u32 = 0x0000_0191, ro;
         [0x1001] error_register: u8 = 0x00, ro;
+        [0x1008] device_name: visible_string<32> = "STM32 CANopen node", ro;
         [0x1018] identity: record {
             [1] vendor_id: u32 = 0x0000_CAFE, ro;
             [2] product_code: u32 = 0x0001, ro;

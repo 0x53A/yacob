@@ -18,6 +18,26 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --exclude hil-tests
 
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Bare-metal no_std
+        run: cargo check -p canopen-core -p canwsd-proto --no-default-features --target thumbv7em-none-eabihf
+      - name: Embassy
+        run: cargo check -p canopen-core --no-default-features --features embassy --target thumbv7em-none-eabihf
+      - name: Browser transport
+        run: cargo check -p canopen-web --target wasm32-unknown-unknown
+      - name: Browser monitor
+        run: cargo check -p canopen-egui --no-default-features --target wasm32-unknown-unknown
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
   interop:
     runs-on: ubuntu-latest
     steps:
@@ -35,15 +55,15 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        example: [stm32-node, stm32-fwupdate]
+        example: [stm32-node, stm32-fwupdate, emdm-fwupdate, f767-canwsd-fwupdate]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: thumbv7em-none-eabihf
+          targets: thumbv7em-none-eabihf, thumbv7em-none-eabi
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: examples/${{ matrix.example }}
       - name: Build firmware
-        run: cargo build --release
+        run: cargo build --workspace --release
         working-directory: examples/${{ matrix.example }}

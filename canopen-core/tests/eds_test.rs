@@ -108,6 +108,13 @@ fn eds_import_preserves_declared_pdo_mapping_length() {
     assert_eq!(config.mappings[0].index, 0x2000);
     assert_eq!(config.mappings[0].subindex, 0);
     assert_eq!(config.mappings[0].bit_length, 8);
+    assert!(!config.enabled);
+    assert_eq!(config.cob_id, 0x181);
+
+    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
+    let node = BoolMappedAsU8OdNode::new(canopen_core::node::NodeConfig::from_od(&od, node_id), od);
+    assert_eq!(node.od().read(0x1800, 1, &mut buf), Ok(4));
+    assert_eq!(u32::from_le_bytes(buf), 0xC000_0181);
 }
 
 #[test]

@@ -320,7 +320,8 @@ fn parse_eds_content_with_overrides(
                         && var.pdo_mappable == first.pdo_mappable
                         && var.capacity == first.capacity
                 });
-                let use_array = sub_entries.len() >= 4
+                let use_array = (4..=254).contains(&sub_entries.len())
+                    && !crate::dsl::is_variable_length_type(&first.type_name.to_string())
                     && all_zero_defaults
                     && contiguous_and_uniform
                     && !mapped_indices.contains(index);
@@ -773,7 +774,7 @@ fn parse_var_entry(
         return Ok(None);
     };
     let access_str = get_prop(props, "AccessType").unwrap_or_else(|| "ro".to_string());
-    let default_str = get_prop(props, "DefaultValue").unwrap_or_else(|| "0".to_string());
+    let default_str = get_prop(props, "DefaultValue").unwrap_or_default();
     let pdo_mapping = get_prop(props, "PDOMapping")
         .and_then(|v| parse_int(&v))
         .unwrap_or(0)
@@ -816,12 +817,13 @@ fn parse_var_entry(
     let default_value = if is_varlen {
         // Preserve string defaults for visible_string
         if rust_type == "visible_string" {
-            let stripped = default_str.trim().trim_matches('"');
-            if !stripped.is_empty() {
-                syn::parse_str::<syn::Expr>(&format!("\"{}\"", stripped)).ok()
-            } else {
-                None
-            }
+            let value = default_str.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            let literal = syn::LitStr::new(value, Span::call_site());
+            Some(syn::parse_quote!(#literal))
         } else {
             None
         }
@@ -890,18 +892,18 @@ fn sanitize_name(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() {
+            if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
             } else {
                 '_'
             }
         })
         .collect();
-    // Ensure it starts with a letter or underscore
-    if s.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("_{s}")
-    } else if s.is_empty() {
+    // Prefix keywords and identifiers that start with a digit.
+    if s.chars().all(|c| c == '_') {
         "_unnamed".to_string()
+    } else if syn::parse_str::<Ident>(&s).is_err() {
+        format!("_{s}")
     } else {
         s
     }
@@ -936,13 +938,25 @@ fn normalize_default(value: &str, data_type: u16) -> Option<String> {
             Some(hex) => u32::from_str_radix(hex, 16)
                 .ok()
                 .map(|_| format!("f32::from_bits(0x{hex})")),
-            None => v.parse::<f32>().ok().map(|_| format!("{v}f32")),
+            None => v.parse::<f32>().ok().map(|value| {
+                if value.is_finite() {
+                    format!("{value:?}f32")
+                } else {
+                    format!("f32::from_bits({})", value.to_bits())
+                }
+            }),
         },
         0x0011 => match hex {
             Some(hex) => u64::from_str_radix(hex, 16)
                 .ok()
                 .map(|_| format!("f64::from_bits(0x{hex})")),
-            None => v.parse::<f64>().ok().map(|_| format!("{v}f64")),
+            None => v.parse::<f64>().ok().map(|value| {
+                if value.is_finite() {
+                    format!("{value:?}f64")
+                } else {
+                    format!("f64::from_bits({})", value.to_bits())
+                }
+            }),
         },
         _ => {
             let (bits, signed) = match data_type {
@@ -986,6 +1000,35 @@ fn normalize_default(value: &str, data_type: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_vendor_string_arrays_and_identifiers() {
+        let mut eds = "[2000]\nObjectType=8\nParameterName=Type\n".to_owned();
+        for (sub, name) in ["In", "m/s²", "Match", "Ref"].into_iter().enumerate() {
+            eds.push_str(&format!(
+                "[2000sub{}]\nParameterName={name}\nDataType=9\n",
+                sub + 1
+            ));
+        }
+        eds.push_str("[2001]\nParameterName=Loop\nDataType=9\nDefaultValue=\"C:\\a \"quoted\"\"\n");
+        let (entries, _) = parse_eds_content(&eds).unwrap();
+        let EntryKind::Record(subs) = &entries[0].kind else {
+            panic!("variable-length elements require individual storage");
+        };
+        assert_eq!(subs[1].name, "_type_m_s_");
+        assert_eq!(entries[1].name, "_loop");
+        let EntryKind::Var(var) = &entries[1].kind else {
+            panic!("expected VAR")
+        };
+        let Some(syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        })) = &var.default_value
+        else {
+            panic!("expected a string literal");
+        };
+        assert_eq!(literal.value(), "C:\\a \"quoted\"");
+    }
 
     #[test]
     fn eds_array_keeps_sparse_and_pdo_mapped_elements_at_their_addresses() {
@@ -1072,6 +1115,11 @@ mod tests {
             (0x0001, "0", Some("false")),
             (0x0001, "2", None),
             (0x0008, "1.5", Some("1.5f32")),
+            (0x0008, "+1.5", Some("1.5f32")),
+            (0x0008, "1.", Some("1.0f32")),
+            (0x0011, ".5", Some("0.5f64")),
+            (0x0008, "NaN", Some("f32::from_bits(2143289344)")),
+            (0x0011, "inf", Some("f64::from_bits(9218868437227405312)")),
             (0x0008, "x", None),
             (0x0007, "$NODEID+0x80", Some("0")),
             (0x0007, "", Some("0")),

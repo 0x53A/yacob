@@ -79,7 +79,10 @@ impl ResolvedMapping {
 }
 
 /// Resolve PDO field names to (index, subindex, bit_length) using the flat entry list.
-pub(crate) fn resolve_pdo_mappings(pdo: &PdoDef, flat: &[FlatEntry]) -> Vec<ResolvedMapping> {
+pub(crate) fn resolve_pdo_mappings(
+    pdo: &PdoDef,
+    flat: &[FlatEntry],
+) -> Result<Vec<ResolvedMapping>, String> {
     let pdo_label = format!(
         "{}[{}]",
         match pdo.direction {
@@ -102,42 +105,22 @@ pub(crate) fn resolve_pdo_mappings(pdo: &PdoDef, flat: &[FlatEntry]) -> Vec<Reso
         let entry = flat
             .iter()
             .find(|e| e.field_name == *field_name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "{pdo_label} references unknown field `{field_name}`. \
-                     Make sure it is defined as a VAR or RECORD sub-entry in the OD.",
-                )
-            });
+            .ok_or_else(|| format!(
+                "{pdo_label} references unknown field `{field_name}`. \
+                 Make sure it is defined as a VAR or RECORD sub-entry in the OD.",
+            ))?;
         if !entry.var.pdo_mappable {
-            panic!(
-                "{pdo_label} maps field `{field_name}` (0x{:04X}:{}) which is not PDO-mappable. \
-                 Add `, pdo` to its definition, e.g.: `[{}] {field_name}: {} = ..., {}, pdo;`",
-                entry.index,
-                entry.subindex,
-                entry.subindex,
-                entry.var.type_name,
-                match entry.var.access {
-                    AccessKind::Ro => "ro",
-                    AccessKind::Wo => "wo",
-                    AccessKind::Rw => "rw",
-                    AccessKind::Const => "const",
-                },
-            );
+            return Err(format!(
+                "{pdo_label} maps field `{field_name}` (0x{:04X}:{}) which is not PDO-mappable",
+                entry.index, entry.subindex
+            ));
         }
-        let ty_str = entry.var.type_name.to_string();
-        if is_variable_length_type(&ty_str) {
-            panic!(
-                "{pdo_label} maps field `{field_name}` which has variable-length type `{ty_str}`. \
-                 Only fixed-size types (bool, u8, u16, u24, u32, i8, i16, i24, i32, f32, f64) can be PDO-mapped.",
-            );
-        }
-        let bit_length = mapping.bit_length.unwrap_or_else(|| {
-            if ty_str == "bool" {
-                1
-            } else {
-                type_size(&ty_str).expect("unsupported type") as u8 * 8
-            }
-        });
+        let ty = entry.var.type_name.to_string();
+        let size = type_size(&ty).ok_or_else(|| {
+            format!("{pdo_label} maps field `{field_name}` with unsupported type `{ty}`")
+        })?;
+        let default_bits = if ty == "bool" { 1 } else { size as u8 * 8 };
+        let bit_length = mapping.bit_length.unwrap_or(default_bits);
         resolved.push(ResolvedMapping {
             index: entry.index,
             subindex: entry.subindex,
@@ -146,25 +129,34 @@ pub(crate) fn resolve_pdo_mappings(pdo: &PdoDef, flat: &[FlatEntry]) -> Vec<Reso
     }
     let total_bits: usize = resolved.iter().map(|m| m.bit_length as usize).sum();
     if total_bits > PDO_MAX_PAYLOAD_BITS {
-        panic!(
+        return Err(format!(
             "{pdo_label} maps {total_bits} bits, but classic CANopen PDOs can carry at most {PDO_MAX_PAYLOAD_BITS} bits"
-        );
+        ));
     }
-    resolved
+    Ok(resolved)
 }
 
 pub fn generate(od: OdDefinition) -> TokenStream {
+    let flat = flatten(&od.entries);
+    let all_mappings = match od
+        .pdos
+        .iter()
+        .map(|pdo| resolve_pdo_mappings(pdo, &flat))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(mappings) => mappings,
+        Err(error) => return syn::Error::new(od.name.span(), error).to_compile_error(),
+    };
+    let eds_content = crate::eds_export::generate_eds(&od, &all_mappings);
     if let Some(path) = &od.export_eds_path {
-        if let Err(message) = crate::eds_export::export_eds_file(&od, path) {
+        if let Err(message) = crate::eds_export::export_eds_file(&eds_content, path) {
             return syn::Error::new(proc_macro2::Span::call_site(), message).to_compile_error();
         }
     }
-    let eds_content = crate::eds_export::generate_eds(&od);
     let eds_compressed = miniz_oxide::deflate::compress_to_vec(eds_content.as_bytes(), 6);
     let vis = &od.vis;
     let name = &od.name;
     let use_alloc = od.use_alloc;
-    let flat = flatten(&od.entries);
     let arrays = collect_arrays(&od.entries);
 
     // Count TPDOs and RPDOs
@@ -192,15 +184,15 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         }
     }
 
-    // Resolve PDO mappings (field names → index/subindex/bit_length)
-    let tpdo_resolved: Vec<Vec<ResolvedMapping>> = tpdo_defs
-        .iter()
-        .map(|p| resolve_pdo_mappings(p, &flat))
-        .collect();
-    let rpdo_resolved: Vec<Vec<ResolvedMapping>> = rpdo_defs
-        .iter()
-        .map(|p| resolve_pdo_mappings(p, &flat))
-        .collect();
+    let mappings_for = |direction| {
+        od.pdos
+            .iter()
+            .zip(&all_mappings)
+            .filter_map(|(definition, mappings)| (definition.direction == direction).then_some(mappings))
+            .collect::<Vec<_>>()
+    };
+    let tpdo_resolved = mappings_for(PdoDirection::Tpdo);
+    let rpdo_resolved = mappings_for(PdoDirection::Rpdo);
 
     // ---- Additional SDO servers (0x1201+) ----
     let sdo_servers = &od.sdo_servers;
@@ -382,7 +374,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 if use_alloc {
                     if ty_str == "visible_string" {
                         if let Some(ref default_expr) = e.var.default_value {
-                            quote! { #fname: alloc::string::String::from(&#default_expr.to_string()) }
+                            quote! { #fname: alloc::string::String::from(#default_expr) }
                         } else {
                             quote! { #fname: alloc::string::String::new() }
                         }
@@ -393,7 +385,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                     if let Some(ref default_expr) = e.var.default_value {
                         quote! { #fname: {
                             let mut s = canopen_core::heapless::String::new();
-                            let _ = s.push_str(&#default_expr.to_string());
+                            let _ = s.push_str(#default_expr);
                             s
                         }}
                     } else {
@@ -654,7 +646,11 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                         Some(CobIdSpec::Absolute(id)) => quote! { #id },
                         // 0 = resolved at runtime with node_id (predefined
                         // default or node-relative base)
-                        Some(CobIdSpec::NodeRelative(_)) | None => quote! { 0 },
+                        Some(CobIdSpec::NodeRelative(base)) => {
+                            let flags = base & 0xC000_0000;
+                            quote! { #flags }
+                        }
+                        None => quote! { 0 },
                     }
                 })
                 .collect();
@@ -686,7 +682,11 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 .iter()
                 .map(|p| match p.cob_id {
                     Some(CobIdSpec::Absolute(id)) => quote! { #id },
-                    Some(CobIdSpec::NodeRelative(_)) | None => quote! { 0 },
+                    Some(CobIdSpec::NodeRelative(base)) => {
+                        let flags = base & 0xC000_0000;
+                        quote! { #flags }
+                    }
+                    None => quote! { 0 },
                 })
                 .collect();
             let tt: Vec<u8> = rpdo_defs.iter().map(|p| p.transmission_type).collect();
@@ -876,7 +876,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                         j += 1;
                     }
                     if total_bits > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                        return Err(canopen_core::od::OdError::ValueRange);
+                        return Err(canopen_core::od::OdError::Abort(
+                            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
+                        ));
                     }
                     self.tpdo_mapping_count[#n] = data[0];
                     Ok(())
@@ -1023,7 +1025,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                         j += 1;
                     }
                     if total_bits > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                        return Err(canopen_core::od::OdError::ValueRange);
+                        return Err(canopen_core::od::OdError::Abort(
+                            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
+                        ));
                     }
                     self.rpdo_mapping_count[#n] = data[0];
                     Ok(())
@@ -1332,26 +1336,28 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         // Generate tpdo_configs() method body
         let tpdo_config_items: Vec<TokenStream> = tpdo_defs.iter().enumerate().map(|(i, pdo)| {
             let n = pdo.number;
-            // A stored COB-ID of 0 means "resolve at runtime with node_id":
-            // node-relative base if declared, else the predefined default
-            // (PDO 1-4 only). PDOs >4 without a node-relative base always
-            // have an absolute cob_id (enforced by the DSL), so 0 can only
-            // mean "disabled" there.
-            let default_cob = match pdo.cob_id {
+            // Node-relative defaults store only the communication flags
+            // until Node::new writes the resolved COB-ID back to the OD.
+            let (unresolved_raw, default_cob) = match pdo.cob_id {
                 Some(CobIdSpec::NodeRelative(base)) => {
-                    let base = base as u16;
-                    quote! { #base + node_id.raw() as u16 }
+                    let flags = base & 0xC000_0000;
+                    let base = (base & 0x7ff) as u16;
+                    (flags, quote! {{
+                        let id = #base + u16::from(node_id.raw());
+                        assert!(id <= 0x7ff, "node-relative PDO COB-ID exceeds the standard CAN range");
+                        id
+                    }})
                 }
                 _ if n <= 4 => {
                     let base: u16 = 0x180 + (n - 1) * 0x100;
-                    quote! { #base + node_id.raw() as u16 }
+                    (0, quote! { #base + node_id.raw() as u16 })
                 }
-                _ => quote! { 0u16 },
+                _ => (0, quote! { 0u16 }),
             };
             quote! {
                 {
                     let raw = self.tpdo_cob_id[#i];
-                    let cob_id = if raw == 0 {
+                    let cob_id = if raw == #unresolved_raw {
                         #default_cob
                     } else {
                         (raw & 0x7FF) as u16
@@ -1382,21 +1388,26 @@ pub fn generate(od: OdDefinition) -> TokenStream {
 
         let rpdo_config_items: Vec<TokenStream> = rpdo_defs.iter().enumerate().map(|(i, pdo)| {
             let n = pdo.number;
-            let default_cob = match pdo.cob_id {
+            let (unresolved_raw, default_cob) = match pdo.cob_id {
                 Some(CobIdSpec::NodeRelative(base)) => {
-                    let base = base as u16;
-                    quote! { #base + node_id.raw() as u16 }
+                    let flags = base & 0xC000_0000;
+                    let base = (base & 0x7ff) as u16;
+                    (flags, quote! {{
+                        let id = #base + u16::from(node_id.raw());
+                        assert!(id <= 0x7ff, "node-relative PDO COB-ID exceeds the standard CAN range");
+                        id
+                    }})
                 }
                 _ if n <= 4 => {
                     let base: u16 = 0x200 + (n - 1) * 0x100;
-                    quote! { #base + node_id.raw() as u16 }
+                    (0, quote! { #base + node_id.raw() as u16 })
                 }
-                _ => quote! { 0u16 },
+                _ => (0, quote! { 0u16 }),
             };
             quote! {
                 {
                     let raw = self.rpdo_cob_id[#i];
-                    let cob_id = if raw == 0 {
+                    let cob_id = if raw == #unresolved_raw {
                         #default_cob
                     } else {
                         (raw & 0x7FF) as u16
@@ -1830,7 +1841,8 @@ fn gen_pdo_meta(index: u16, subindex: u8, dt: &str, access: &str, entry_name: &s
 
 /// `echo_in` → `EchoIn` (for change enum variant names).
 fn to_camel_case(name: &str) -> String {
-    name.split('_')
+    let variant: String = name
+        .split('_')
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -1839,7 +1851,12 @@ fn to_camel_case(name: &str) -> String {
                 None => String::new(),
             }
         })
-        .collect()
+        .collect();
+    if syn::parse_str::<syn::Ident>(&variant).is_ok() {
+        variant
+    } else {
+        format!("Field{variant}")
+    }
 }
 
 fn to_screaming_snake(name: &str) -> String {

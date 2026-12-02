@@ -66,9 +66,9 @@ fn tpdo_partial_mapping_transmits_low_bits() {
     config.mappings.push(mapping(0x6000, 16)).unwrap();
     config.mappings.push(mapping(0x6002, 12)).unwrap();
     let mut engine = TpdoEngine::<1>::new([config]);
-    let dirty = heapless::Vec::<(u16, u8), 1>::new();
     let mut out = heapless::Vec::<CanFrame, 1>::new();
-    engine.poll(&od, 10_000, &dirty, &mut out);
+    engine.poll(&od, 0, &mut out);
+    engine.poll(&od, 10_000, &mut out);
     assert_eq!(out.len(), 1, "partial TPDO mapping must be built");
     assert_eq!(out[0].data(), &[0x34, 0x12, 0xFE, 0x0F]);
 }

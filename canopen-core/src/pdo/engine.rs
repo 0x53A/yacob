@@ -331,21 +331,24 @@ pub fn validate_mapping_target(
     receive: bool,
 ) -> Result<(), crate::od::OdError> {
     let index = (descriptor >> 16) as u16;
-    if is_dummy_mapping_index(index) {
-        return Ok(());
-    }
-    let meta = od.lookup(index, (descriptor >> 8) as u8);
-    let eligible = meta.is_some_and(|meta| {
-        meta.pdo_mappable
-            && if receive {
-                matches!(
-                    meta.access,
-                    crate::od::AccessType::Wo | crate::od::AccessType::Rw
-                )
-            } else {
-                !matches!(meta.access, crate::od::AccessType::Wo)
-            }
-    });
+    let bits = (descriptor & 0xff) as usize;
+    let eligible = if is_dummy_mapping_index(index) {
+        (1..=PDO_MAX_PAYLOAD_BITS).contains(&bits)
+    } else {
+        od.lookup(index, (descriptor >> 8) as u8).is_some_and(|meta| {
+            bits != 0
+                && meta.data_type.size().is_some_and(|size| bits <= size * 8)
+                && meta.pdo_mappable
+                && if receive {
+                    matches!(
+                        meta.access,
+                        crate::od::AccessType::Wo | crate::od::AccessType::Rw
+                    )
+                } else {
+                    !matches!(meta.access, crate::od::AccessType::Wo)
+                }
+        })
+    };
     if eligible {
         Ok(())
     } else {
@@ -359,21 +362,19 @@ pub fn validate_mapping_target(
 pub struct TpdoEngine<const N: usize = 4> {
     pdos: [TpdoConfig; N],
     sync_counter: [u8; N],
-    last_send_us: [u64; N],
+    timer_base_us: [u64; N],
+    timer_started: [bool; N],
+    has_sent: [bool; N],
     /// Application event latched for a synchronous acyclic TPDO (type 0),
     /// waiting for the SYNC that will transmit it.
     ///
-    /// CiA 301 transmits type 0 on the SYNC *following* an application event,
-    /// which is generally not the same processing cycle: the caller's dirty
-    /// set is rebuilt and cleared every cycle, so the trigger has to be
-    /// latched here or it is lost between pulses.
+    /// The trigger survives until the first SYNC after the application event.
     sync_event_pending: [bool; N],
     /// Application event latched for an asynchronous event-driven TPDO
     /// (types 254/255), waiting for inhibit time to expire.
     ///
     /// Changes are coalesced per TPDO: when the PDO becomes eligible it samples
-    /// the latest process image once. Keeping this state per PDO also means
-    /// correctness does not depend on the caller's bounded dirty-address set.
+    /// the latest process image once.
     async_event_pending: [bool; N],
 }
 
@@ -382,7 +383,9 @@ impl<const N: usize> TpdoEngine<N> {
         Self {
             pdos,
             sync_counter: [0; N],
-            last_send_us: [0; N],
+            timer_base_us: [0; N],
+            timer_started: [false; N],
+            has_sent: [false; N],
             sync_event_pending: [false; N],
             async_event_pending: [false; N],
         }
@@ -411,7 +414,7 @@ impl<const N: usize> TpdoEngine<N> {
     /// Type 0 retains the trigger until SYNC. Types 254/255 retain it until
     /// inhibit time permits transmission. Cyclic synchronous types ignore
     /// application changes.
-    pub(crate) fn notify_changed(&mut self, index: u16, subindex: u8) {
+    pub fn notify_changed(&mut self, index: u16, subindex: u8) {
         for slot in 0..N {
             if self.pdos[slot].enabled
                 && self.pdos[slot]
@@ -450,27 +453,6 @@ impl<const N: usize> TpdoEngine<N> {
         })
     }
 
-    /// Latch application events for synchronous acyclic TPDOs (type 0).
-    ///
-    /// Call once per processing cycle, before any SYNC in that cycle is
-    /// consumed, with the same dirty set [`poll`](Self::poll) gets. The latch
-    /// is what makes type 0 work across cycles: the dirty set is cleared at
-    /// the end of every cycle, but the SYNC that should carry the event may
-    /// be many cycles away. [`on_sync`](Self::on_sync) consumes it.
-    pub fn latch_sync_events<const DIRTY: usize>(&mut self, dirty: &Vec<(u16, u8), DIRTY>) {
-        if dirty.is_empty() {
-            return;
-        }
-        for i in 0..N {
-            if self.pdos[i].enabled
-                && self.pdos[i].transmission_type == 0
-                && self.has_dirty_mapping(i, dirty)
-            {
-                self.sync_event_pending[i] = true;
-            }
-        }
-    }
-
     /// Drop every latched synchronous acyclic trigger.
     ///
     /// Called when leaving Operational, where PDOs stop flowing: an event
@@ -487,6 +469,8 @@ impl<const N: usize> TpdoEngine<N> {
     /// [`discard_sync_events`](Self::discard_sync_events).
     pub fn discard_async_events(&mut self) {
         self.async_event_pending = [false; N];
+        self.timer_started = [false; N];
+        self.has_sent = [false; N];
     }
 
     /// Reset all runtime transmission state without changing PDO config.
@@ -505,14 +489,14 @@ impl<const N: usize> TpdoEngine<N> {
     pub(crate) fn reset_communication_state(&mut self) {
         self.sync_counter = [0; N];
         self.sync_event_pending = [false; N];
-        self.async_event_pending = [false; N];
+        self.discard_async_events();
     }
 
     /// Called on SYNC reception. Returns frames to transmit for sync-triggered PDOs.
     ///
     /// Synchronous cyclic PDOs (1..=240) fire on their own SYNC count.
     /// Synchronous acyclic PDOs (type 0) fire once per application event
-    /// latched by [`latch_sync_events`](Self::latch_sync_events).
+    /// latched by [`notify_changed`](Self::notify_changed).
     pub fn on_sync<OD: ObjectDictionary>(&mut self, od: &OD, out: &mut Vec<CanFrame, N>) {
         for i in 0..N {
             if !self.pdos[i].enabled {
@@ -543,42 +527,17 @@ impl<const N: usize> TpdoEngine<N> {
         }
     }
 
-    /// Does the dirty set contain any entry this PDO maps?
-    fn has_dirty_mapping<const DIRTY: usize>(
-        &self,
-        pdo_idx: usize,
-        dirty: &Vec<(u16, u8), DIRTY>,
-    ) -> bool {
-        !dirty.is_empty()
-            && self.pdos[pdo_idx].mappings.iter().any(|m| {
-                dirty
-                    .iter()
-                    .any(|&(idx, sub)| idx == m.index && sub == m.subindex)
-            })
-    }
-
-    /// Called periodically. Checks event timers and dirty entries for event-driven PDOs.
-    ///
-    /// If any mapped entry is in the `dirty` set and the inhibit time has elapsed,
-    /// the PDO is sent immediately (event-driven). The dirty set should be cleared
-    /// by the caller after this returns.
-    pub fn poll<OD: ObjectDictionary, const DIRTY: usize>(
-        &mut self,
-        od: &OD,
-        now_us: u64,
-        dirty: &Vec<(u16, u8), DIRTY>,
-        out: &mut Vec<CanFrame, N>,
-    ) {
-        self.poll_with(od, now_us, dirty, |frame| out.push(*frame).is_ok());
+    /// Poll application triggers and event timers for asynchronous TPDOs.
+    pub fn poll<OD: ObjectDictionary>(&mut self, od: &OD, now_us: u64, out: &mut Vec<CanFrame, N>) {
+        self.poll_with(od, now_us, |frame| out.push(*frame).is_ok());
     }
 
     /// Node's immediate transmit path: retain the trigger and timing state
     /// until the transport accepts the latest process image.
-    pub(crate) fn poll_with<OD: ObjectDictionary, const DIRTY: usize>(
+    pub(crate) fn poll_with<OD: ObjectDictionary>(
         &mut self,
         od: &OD,
         now_us: u64,
-        dirty: &Vec<(u16, u8), DIRTY>,
         mut accept: impl FnMut(&CanFrame) -> bool,
     ) {
         for i in 0..N {
@@ -591,14 +550,11 @@ impl<const N: usize> TpdoEngine<N> {
             }
 
             let inhibit_us = self.pdos[i].inhibit_time_100us as u64 * 100;
-            let elapsed = now_us.wrapping_sub(self.last_send_us[i]);
-
-            // Latch the application event before checking inhibit time. The
-            // caller clears its dirty set after this poll, while the event may
-            // need to survive for several processing cycles.
-            if self.has_dirty_mapping(i, dirty) {
-                self.async_event_pending[i] = true;
+            if !self.timer_started[i] {
+                self.timer_base_us[i] = now_us;
+                self.timer_started[i] = true;
             }
+            let elapsed = now_us.wrapping_sub(self.timer_base_us[i]);
 
             // Both application and event-timer triggers respect inhibit time.
             let timer_trigger = self.pdos[i].event_timer_ms > 0 && {
@@ -607,10 +563,13 @@ impl<const N: usize> TpdoEngine<N> {
             };
 
             let application_trigger = self.async_event_pending[i];
-            if (application_trigger || timer_trigger) && elapsed >= inhibit_us {
+            if (application_trigger || timer_trigger)
+                && (!self.has_sent[i] || elapsed >= inhibit_us)
+            {
                 if let Some(frame) = self.build_pdo_frame(i, od) {
                     if accept(&frame) {
-                        self.last_send_us[i] = now_us;
+                        self.timer_base_us[i] = now_us;
+                        self.has_sent[i] = true;
                         // A timer transmission carries the same latest process
                         // image and therefore also satisfies a pending event.
                         self.async_event_pending[i] = false;
@@ -620,11 +579,28 @@ impl<const N: usize> TpdoEngine<N> {
         }
     }
 
-    fn build_pdo_frame<OD: ObjectDictionary>(&self, pdo_idx: usize, od: &OD) -> Option<CanFrame> {
-        let pdo = &self.pdos[pdo_idx];
+    pub(crate) fn event_payload(&self, slot: usize, od: &impl ObjectDictionary) -> Option<u64> {
+        let pdo = &self.pdos[slot];
+        if pdo.enabled && matches!(pdo.transmission_type, 0 | 254 | 255) {
+            Self::pack_pdo_payload(pdo, od).map(|(bytes, _)| u64::from_le_bytes(bytes))
+        } else {
+            None
+        }
+    }
+
+    fn build_pdo_frame(&self, slot: usize, od: &impl ObjectDictionary) -> Option<CanFrame> {
+        let pdo = &self.pdos[slot];
         if pdo.cob_id == 0 {
             return None; // Reserved for NMT.
         }
+        let (bytes, len) = Self::pack_pdo_payload(pdo, od)?;
+        CanFrame::new(pdo.cob_id, &bytes[..len])
+    }
+
+    fn pack_pdo_payload(
+        pdo: &TpdoConfig<PDO_MAX_MAPPINGS>,
+        od: &impl ObjectDictionary,
+    ) -> Option<([u8; 8], usize)> {
         let mut data = [0u8; 8];
         let mut object_data = [0u8; 8];
         let mut bit_offset: usize = 0;
@@ -652,8 +628,7 @@ impl<const N: usize> TpdoEngine<N> {
             bit_offset = end_bit;
         }
 
-        let total_bytes = (bit_offset + 7) / 8;
-        CanFrame::new(pdo.cob_id, &data[..total_bytes])
+        Some((data, bit_offset.div_ceil(8)))
     }
 }
 
@@ -992,17 +967,7 @@ mod tests {
 
     /// An empty dirty set, for TPDO tests that do not exercise the
     /// application-event trigger (sync-cyclic and event-timer paths).
-    fn no_dirty() -> Vec<(u16, u8), 8> {
-        Vec::new()
-    }
-
     /// A dirty set naming a single OD entry.
-    fn dirty(index: u16, subindex: u8) -> Vec<(u16, u8), 8> {
-        let mut v = Vec::new();
-        v.push((index, subindex)).unwrap();
-        v
-    }
-
     struct PdoTestOd {
         input1: u8,
         input2: u16,
@@ -1773,30 +1738,29 @@ mod tests {
             output_flag1: false,
             output_flag2: false,
         };
-        let dirty = Vec::<(u16, u8), 8>::new();
 
-        // At t=0, diff is 0 which is < 100ms
+        // The first poll starts the timer at the current clock epoch.
         let mut out = Vec::<CanFrame, 1>::new();
-        engine.poll(&od, 0, &dirty, &mut out);
+        engine.poll(&od, 5_000_000, &mut out);
         assert_eq!(out.len(), 0);
 
         // At t=100ms - first send
-        engine.poll(&od, 100_000, &dirty, &mut out);
+        engine.poll(&od, 5_100_000, &mut out);
         assert_eq!(out.len(), 1);
 
         // 150ms later - too early
         out.clear();
-        engine.poll(&od, 150_000, &dirty, &mut out);
+        engine.poll(&od, 5_150_000, &mut out);
         assert_eq!(out.len(), 0);
 
         // 200ms - due again
         out.clear();
-        engine.poll(&od, 200_000, &dirty, &mut out);
+        engine.poll(&od, 5_200_000, &mut out);
         assert_eq!(out.len(), 1);
 
         engine.config_mut(PdoNumber::of::<1>()).unwrap().cob_id = 0;
         out.clear();
-        engine.poll(&od, 300_000, &dirty, &mut out);
+        engine.poll(&od, 5_300_000, &mut out);
         assert!(out.is_empty(), "PDO must never emit on the NMT COB-ID");
     }
 
@@ -1972,16 +1936,15 @@ mod tests {
 
         // Nothing changed since the last pulse: type 0 is acyclic, so silence.
         let mut out = Vec::<CanFrame, 1>::new();
-        engine.latch_sync_events(&no_dirty());
         engine.on_sync(&od, &mut out);
         assert!(out.is_empty());
 
         // A change to a *different* entry is not this PDO's trigger.
-        engine.latch_sync_events(&dirty(0x6000, 2));
+        engine.notify_changed(0x6000, 2);
         engine.on_sync(&od, &mut out);
         assert!(out.is_empty());
 
-        engine.latch_sync_events(&dirty(0x6000, 1));
+        engine.notify_changed(0x6000, 1);
         engine.on_sync(&od, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].raw_id(), 0x181);
@@ -1989,16 +1952,12 @@ mod tests {
 
         // One transmission per event: the next pulse is silent again.
         out.clear();
-        engine.latch_sync_events(&no_dirty());
         engine.on_sync(&od, &mut out);
         assert!(out.is_empty(), "type 0 repeated without a new event");
     }
 
     #[test]
     fn tpdo_sync_acyclic_trigger_survives_cycles_without_a_sync() {
-        // The regression the latch exists for: the caller's dirty set is
-        // cleared every cycle, so an event several cycles before the pulse
-        // must still be transmitted on it.
         let mut mappings = Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
         mappings
             .push(PdoMapping {
@@ -2020,16 +1979,14 @@ mod tests {
         od.input1 = 0x42;
 
         // Cycle 1: the application changes a mapped entry, no SYNC arrives.
-        engine.latch_sync_events(&dirty(0x6000, 1));
+        engine.notify_changed(0x6000, 1);
 
-        // Cycles 2 and 3: nothing dirty any more, still no SYNC.
         let mut out = Vec::<CanFrame, 1>::new();
-        engine.latch_sync_events(&no_dirty());
-        engine.latch_sync_events(&no_dirty());
+        engine.poll(&od, 100, &mut out);
+        engine.poll(&od, 200, &mut out);
         assert!(out.is_empty());
 
         // Cycle 4: the pulse finally arrives and must carry the old event.
-        engine.latch_sync_events(&no_dirty());
         engine.on_sync(&od, &mut out);
         assert_eq!(out.len(), 1, "trigger lost between pulses");
         assert_eq!(out[0].data(), &[0x42]);
@@ -2056,7 +2013,7 @@ mod tests {
         }]);
         let od = zeroed_od();
 
-        engine.latch_sync_events(&dirty(0x6000, 1));
+        engine.notify_changed(0x6000, 1);
         engine.discard_sync_events();
 
         let mut out = Vec::<CanFrame, 1>::new();
@@ -2121,24 +2078,23 @@ mod tests {
         }]);
         let od = zeroed_od();
         let mut out = Vec::<CanFrame, 1>::new();
-        let no_dirty = Vec::<(u16, u8), 1>::new();
 
         // First change transmits and starts the inhibit window.
         engine.notify_changed(0x6000, 1);
-        engine.poll(&od, 100_000, &no_dirty, &mut out);
+        engine.poll(&od, 100_000, &mut out);
         assert_eq!(out.len(), 1);
         out.clear();
 
         // Second change lands inside the window and stays latched.
         engine.notify_changed(0x6000, 1);
-        engine.poll(&od, 110_000, &no_dirty, &mut out);
+        engine.poll(&od, 110_000, &mut out);
         assert!(out.is_empty());
 
         engine.reset_communication_state();
 
         // The latched event belonged to the pre-reset session. Well past the
         // inhibit time it must not be transmitted.
-        engine.poll(&od, 400_000, &no_dirty, &mut out);
+        engine.poll(&od, 400_000, &mut out);
         assert!(
             out.is_empty(),
             "pre-reset asynchronous event transmitted after reset: {out:?}"

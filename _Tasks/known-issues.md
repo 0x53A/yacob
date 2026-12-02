@@ -27,8 +27,9 @@ Feature and conformance omissions are tracked in
 [`conformance-matrix.md`](conformance-matrix.md). Stateful protocol designs are
 expanded in [`protocol-reliability-followups.md`](protocol-reliability-followups.md)
 and [`sync-feature-audit.md`](sync-feature-audit.md).
-[Architecture notes](architecture-review-2026-09-07.md) are proposals, not
-decisions.
+[Architecture notes](architecture-review-2026-09-07.md) and the
+[sans-IO core RFC](sans-io-core-spec.md) are proposals under discussion, not
+yet implemented.
 
 Downstream users (TurnGrip, RES gateway) pin older revisions. Infer their
 behavior from their pin, not from this file.
@@ -338,74 +339,16 @@ Static code review across all workspace crates, excluded STM32 workspaces,
 tools, and interop/HIL suites (no tests or `clippy` executed in this pass).
 Full notes in [review-2026-11-24](review-2026-11-24.md).
 
-**K46 — high — Disabled node-relative PDOs from EDS (`$NODEID+0x80000180`) are silently enabled at runtime.**
-`eds_parser::parse_pdo_cob_id` preserves `CobIdSpec::NodeRelative(0x8000_0180)`,
-but `canopen-derive/src/codegen.rs` initializes `NodeRelative` OD slots to `0`
-and truncates `base as u16` in `tpdo_configs`/`rpdo_configs`. Bit 31 (disable)
-and bit 30 (RTR) are discarded, the PDO is enabled at runtime, and
-`Node::write_pdo_cob_ids_to_od()` writes the enabled COB-ID back into the OD
-(disagreeing with `eds_export.rs`). Extended 29-bit `NodeRelative` values are
-likewise truncated to 11-bit and enabled.
-
-**K47 — high — `visible_string<N> = "..."` defaults fail to compile in `no_std`/`no_alloc`.**
-`canopen-derive/src/codegen.rs` emits `s.push_str(&#default_expr.to_string())`.
-`ToString` requires `alloc` (and needlessly heap-allocates a temporary `String`
-even when `alloc` is enabled).
-
-**K48 — high — EDS import panics or emits invalid Rust on valid vendor EDS constructs.**
-- Homogeneous 4+ element variable-length `ObjectType=8` arrays (strings/domains)
-  are promoted to `EntryKind::Array` in `eds_parser.rs`, which then panics in
-  `codegen.rs` (`type_size(...).expect("unsupported array element type")`).
-- `sanitize_name` uses `c.is_alphanumeric()`, passing Unicode non-XID characters
-  such as `²`/`³` (e.g. `m/s²` in CiA 402 EDS files) into `Ident::new` (panic),
-  and does not escape Rust keywords (`Type`, `In`, `Match`, `Loop`, `Ref`).
-- `VisibleString` defaults use `syn::parse_str(&format!("\"{}\"", stripped))`,
-  which breaks on embedded `"` or `\` instead of using `syn::LitStr::new`.
-- Float defaults format raw text as `format!("{v}f32")`, emitting invalid Rust
-  for `+1.5`, `1.`, `.5`, `NaN`, or `inf`.
-
 **K49 — high — `PendingSdoTx` silently drops fresh incoming SDO requests when a timeout abort or backed-up response is staged.**
 In `Node::process`, `sdo_tx.begin_poll(...)` stages timeout aborts into
 `sdo_tx.frame` before the RX loop, while `sdo_tx.service(...)` only runs after
 RX. Any incoming SDO request (such as a client retrying after timeout) hits
 `if pending.frame.is_some() { return; }` and is silently discarded.
 
-**K50 — high — First TPDO after boot is falsely inhibited for `inhibit_time`.**
-`TpdoEngine` initializes `last_send_us: [0; N]` without a `has_sent` /
-`Option<u64>` flag (unlike `SyncProducer::armed`). When the monotonic clock
-starts near 0, an event-driven TPDO with `inhibit_time > 0` is suppressed until
-`now_us >= inhibit_us` before its first frame is ever sent. With a non-zero
-clock epoch, `event_timer_ms` fires immediately on first poll, and leaving or
-re-entering Operational never resets `last_send_us`.
-
-**K51 — high — Zero-length SDO block download is impossible, and final block upload ACK rejects `blksize == 0`.**
-- K34 fixed 0-byte block *upload* (`n_unused = 7`), but `handle_block_download`
-  rejects `n_unused > 6` while End Block Download is gated on `awaiting_end`
-  from a `c=1` segment, making 0-byte block downloads impossible.
-- `handle_block_upload` checks `new_blksize in 1..=127` before checking whether
-  all data is already acknowledged (`ackseq == last_seqno && offset == total_len`),
-  aborting masters that send `blksize = 0` on the final ACK.
-
-**K52 — high — Dynamic PDO mapping validation misses bit-width/fixed-size checks and returns wrong abort code for >64 bits.**
-`validate_mapping_target` checks `pdo_mappable` and `access` only, not
-`bit_length > 0`, `bit_length <= object_size * 8`, or fixed-size type. Invalid
-dynamic mappings (e.g. 32 bits from a `u8`, or a `visible_string`) commit via
-SDO and then fail permanently at runtime. Total mapped bits >64 return
-`OdError::ValueRange` (`0x0609_0030`) instead of `AbortCode::PdoLengthExceeded`
-(`0x0604_0042`).
-
-**K53 — high — `pdo_client_from_eds!` / `device_from_eds!` omit `u64`/`i64` and do not validate `payload_bits <= 64`.**
-`pdo_client_codegen.rs` supports `f64` but omits `u64`/`i64` from
-`wire_bits`/`rust_type`/`decode_field`. Neither `pdo_client_from_eds!` nor
-`device_from_eds!` calls `od.validate()` or checks `payload_bits <= 64`, so a
->64-bit EDS PDO compiles into `&data[..payload_bytes]` on `[0u8; 8]` and panics
-at runtime.
-
-**K54 — high — `WebSocketTransport` silently drops expired TX frames without disconnecting.**
-`canopen-linux/src/websocket_transport.rs` already returned `Ok(None)` from
-`transmit()`. When `send_before_expiry` returns `SendOutcome::Expired`, the
-worker discards the frame without closing the connection (contradicting its
-documented contract) and without incrementing any drop counter.
+**K52 — Dynamic PDO mapping still needs the composed configuration path.**
+SDO enforces the disabled-bit check, and activation checks fixed widths,
+access, and aggregate length. Phase 2a still needs to apply the same rules
+to `write_local` and reset replay, and clear per-PDO pending work on disable.
 
 **K55 — medium — SDO `validate_download` ordering and incomplete COB-ID collision checks.**
 - `validate_download` runs before object existence and access checks, so invalid
@@ -441,15 +384,17 @@ documented contract) and without incrementing any drop counter.
 - `SlcanTransport::transmit` turns `WouldBlock` on non-blocking `write_all` into
   fatal `CanError::BusError`, and `canopen_linux::slcan::open` discards all init
   write errors.
+- `UnixSerialPort::write_all` (`canopen-linux/src/slcan.rs`) runs `write_all`
+  then `flush` on a nonblocking TTY. A short write followed by `EAGAIN` leaves
+  part of the frame on the line while the frame is reported as failed; a retry
+  from byte zero corrupts the serial stream. Fix: whole-frame admission into a
+  single-owner buffer that resumes at the saved offset (sans-IO RFC v7 §10.3;
+  found in the Codex v6 review).
 
-**K59 — medium — Security and protocol-handling gaps in `canwsd expose` and the F767 WS bridge.**
-- `tools/canwsd` binds `0.0.0.0:8080` by default with no authentication, no
-  WebSocket `Origin` check (Cross-Site WebSocket Hijacking from browser tabs to
-  physical CAN hardware), no concurrent client cap, and no bound on
-  `ClientCommand::SetFilter` length in `tools/canwsd/src/bridge.rs` (allowing
-  $O(N)$ per-frame userspace filter CPU amplification; dynamic `SetFilter` also
-  leaves up to 16k pre-buffered `DropBuffer` frames unfiltered when kernel
-  filtering succeeds).
+**K59 — medium — Authentication for remote `canwsd` and protocol gaps in the F767 WS bridge.**
+- The host daemon defaults to loopback and checks browser Origin against an
+  explicit allowlist. Remote authenticated deployments use a reverse proxy.
+  An explicitly exposed non-loopback listener has no built-in authentication.
 - `examples/f767-canwsd-fwupdate/common/src/ws.rs` uses a 1 KiB HTTP header
   buffer (drops modern browser handshakes), rejects `?filter=`/`?errors=`,
   closes the session on any WS payload >13 bytes (killing JSON `ClientCommand`
@@ -469,7 +414,7 @@ documented contract) and without incrementing any drop counter.
   calls hardcoded `load_meta()` reading physical MCU flash addresses instead of
   reading through `F`.
 
-**K61 — low — Smaller defects and CI blind spots.**
+**K61 — low — Smaller web, firmware and EDS defects.**
 - `canopen-web/src/transport/canwsd.rs` ignores WebSocket text frames, so
   `ServerStatus::Overflow` and `ServerStatus::BusError` never reach browser UIs.
 - `examples/canopen-egui/src/sdo.rs` calls `Instant::now()` in `on_frame`
@@ -482,48 +427,11 @@ documented contract) and without incrementing any drop counter.
   `StandardId::new` in its TX task).
 - `canopen-derive/src/eds_export.rs::eval_int` evaluates `!0` on unsigned types
   as `-1`, ignores `Expr::Cast` target types, and panics on `-i128::MIN`.
-- `.github/workflows/ci.yml` does not compile-check `no_std`
-  (`canopen-core`/`canwsd-proto --no-default-features`), `wasm32-unknown-unknown`
-  (`canopen-web`, `canopen-egui`), `--features embassy`, `clippy`, or the
-  `emdm-fwupdate`/`f767-canwsd-fwupdate` workspaces.
 
-**K62 — high — `emdm-fwupdate` app blocks the single-threaded Embassy executor before `SCB::sys_reset()`.**
-In `examples/emdm-fwupdate/app/src/main.rs::enter_update`, after `0x2F00:0` is
-written via SDO, `cortex_m::asm::delay(170_000 * 20)` busy-spins without
-yielding to the executor. If `main` runs before `can_tx_task` drains
-`TX_CHANNEL`, the SDO download reply never reaches FDCAN before
-`SCB::sys_reset()` reboots the MCU (compare `f767-canwsd-fwupdate/app`, which
-properly uses `Timer::after_millis(50).await`).
-
-**K63 — high — `Node` NMT Reset omits `EmcyProducer`/`LssSlave`, leaks post-reset RX frames in the same batch, and mishandles Embassy `event_signal`.**
-- `Node::request_reset` and the NMT Reset arms in `dispatch_frame` do not reset
-  `emcy` (pre-reset pending EMCY frames transmit after reboot and
-  `error_register`/`0x1001` survive `ResetApplication`) or `lss` (remains in
-  `LssMode::Configuration` across resets).
-- When NMT Reset arrives mid-RX-drain in `Node::process`, subsequent frames in
-  the same batch are still fed to `sync.process()` and `hb_monitors` while
-  `!self.booted` (`Initializing`), corrupting counters and immediately moving
-  newly-reset heartbeat monitors to `Alive` before boot completes.
-- Embassy `event_signal` (`node.rs:1160`) does not fire when
-  `reset_event.is_some()`, so tasks awaiting `SharedNode::wait_for_change()`
-  miss external NMT resets. Conversely, `OdGuard::drop` (`node.rs:1665`) fires
-  that same `event_signal` when application code writes TPDO-mapped fields,
-  spuriously waking the application task while `protocol_task` polls on a
-  1 ms timer.
-
-**K64 — medium — `canopen-derive` does not bounds-check `array<T, N>` counts or validate `array` element types in `dsl.rs`.**
-`dsl.rs` parses `count: usize` with no `1..=254` check, and `codegen.rs` casts
-`count as u8`. `array<u32, 0>` and `array<u32, 256>` silently emit `sub0 = 0`
-and an empty `1..=0` match range; `array<u32, 300>` truncates OD access to 44
-elements while `eds_export.rs` wraps `sub as u8` and emits duplicate EDS
-sections. `array<visible_string, N>` parses cleanly in DSL and panics in
-`codegen.rs`.
-
-**K65 — medium — `EmcyProducer::clear_error` omits partial-clear error-reset EMCY frames.**
-`canopen-core/src/emcy.rs` only queues EMCY `0x0000` when `error_register`
-reaches `0`. Per CiA 301 §7.2.7.1, clearing one error category while another
-remains active should still send EMCY `0x0000` carrying the updated
-`error_register` byte so consumers observe the cleared bit.
+**K63 — high — The polling runner dispatches post-reset RX in the same batch.**
+An NMT Reset during `Node::process` leaves the node Initializing. Later
+frames in that drain can still reach heartbeat and SYNC before boot-up.
+The Phase 2b RX gate covers this portion of K63.
 
 **K66 — medium — `canopen-egui` connect/repaint, reconnect race, blocking discovery, and per-frame directory scans.**
 - `examples/canopen-egui/src/app.rs` only calls `request_repaint_after(50ms)`
@@ -557,21 +465,10 @@ remains active should still send EMCY `0x0000` carrying the updated
 These items are not defects. They raise the cost and risk of every future
 change. They were found in the 2026-11-04 review.
 
-**A01 — The legacy `dirty_set` / `DIRTY_SET` path.**
-`notify_changed` sets the per-TPDO latch *and* pushes into `dirty_set`.
-`latch_sync_events`/`poll_with` re-latch from `dirty_set`. The latch is
-authoritative, so the set, the const generic, and the `DIRTY` parameter on the
-engine can be removed.
-
 **A02 — Const-generic explosion.**
-`Node<OD, TPDO, RPDO, SDO, EVT_QUEUE, DIRTY_SET>` is repeated across three
-`OdGuard` impls, `SharedNode` and the tests. Remove A01, and move queue sizes
-into one config type or associated consts on the OD.
-
-**A03 — `od_mut()` clones the whole OD.**
-`OdGuard` requires `OD: Clone` and copies the entire OD, including strings and
-domains, to diff the TPDO-mapped fields on drop. This costs RAM and stack on
-MCUs. Snapshot only the mapped bytes, or rely on `notify_changed`.
+`Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>` is repeated across the guard,
+shared node and tests. Move queue sizes into one config type or associated
+consts on the OD.
 
 **A04 — COB-ID validation is scattered and layered upside down.**
 The checks live in:
@@ -620,9 +517,8 @@ carry their own type and `$NODEID` handling. A shared `canopen-eds` crate
 
 **A11 — `canopen-core` mixes device and host code.**
 The no_std device stack sits next to std/host modules: `bus`, `slcan`, `dcf`,
-the deprecated `can_router`/`CanDemux` (still about 660 lines) and the
-heuristic `events` decoder. Split it into device, master and host crates, and
-delete the deprecated router instead of keeping it.
+the async port helpers in `can_router` and the heuristic `events` decoder.
+Split the device, master and host code into separate crates.
 
 **A12 — Documentation and test organization carry history.**
 - `CLAUDE.md` is long and mixes reference with status.

@@ -161,8 +161,8 @@ impl EmcyProducer {
         ));
     }
 
-    /// Clear error register bits. If this leaves the device error-free, sends
-    /// an "error reset" EMCY frame (code 0x0000).
+    /// Clear error register bits and queue an error-reset EMCY (code 0x0000)
+    /// with the updated error register whenever it changes.
     ///
     /// GENERIC is not an independent cause — [`set_error`](Self::set_error)
     /// adds it to every report — so clearing the last remaining category
@@ -187,13 +187,20 @@ impl EmcyProducer {
         } else if cleared_categories != 0 {
             self.error_register = 0;
         }
-        if before != 0 && self.error_register == 0 {
+        if self.error_register != before {
             self.queue(build_emcy_frame(
                 self.node_id,
                 EmcyErrorCode::NoError as u16,
-                0,
+                self.error_register,
                 &[],
             ));
+        }
+    }
+
+    pub(crate) fn reset(&mut self, clear_errors: bool) {
+        self.pending.clear();
+        if clear_errors {
+            self.error_register = 0;
         }
     }
 
@@ -302,12 +309,16 @@ mod tests {
         emcy.set_error(0x8250, error_register::COMMUNICATION, &[]);
         emcy.set_error(0x1000, error_register::MANUFACTURER, &[]);
 
+        emcy.take_pending().unwrap();
+        emcy.take_pending().unwrap();
         emcy.clear_error(error_register::COMMUNICATION);
 
         assert_eq!(
             emcy.error_register(),
             error_register::GENERIC | error_register::MANUFACTURER
         );
+        let frame = emcy.take_pending().unwrap();
+        assert_eq!(&frame.data()[..3], &[0, 0, emcy.error_register()]);
     }
 
     #[test]

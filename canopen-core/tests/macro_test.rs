@@ -423,10 +423,9 @@ fn dsl_bool_pdo_mappings_pack_end_to_end() {
     let config = NodeConfig::<1, 1>::from_od(&od, node_id);
 
     let mut tpdo = TpdoEngine::new(config.tpdo);
-    let mut dirty = Vec::<(u16, u8), 16>::new();
-    dirty.push((0x2000, 1)).unwrap();
+    tpdo.notify_changed(0x2000, 1);
     let mut out = Vec::<CanFrame, 1>::new();
-    tpdo.poll(&od, 0, &dirty, &mut out);
+    tpdo.poll(&od, 0, &mut out);
 
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].raw_id(), 0x181);
@@ -574,11 +573,13 @@ fn mutable_pdo_mapping_rejects_capacity_and_payload_overflow() {
         Err(canopen_core::od::OdError::ValueRange)
     );
 
-    od.write(0x1A00, 1, &0x6000_0140u32.to_le_bytes()).unwrap();
+    od.write(0x1A00, 1, &0x0001_0040u32.to_le_bytes()).unwrap();
     od.write(0x1A00, 2, &0x6000_0101u32.to_le_bytes()).unwrap();
     assert_eq!(
         od.write(0x1A00, 0, &[2]),
-        Err(canopen_core::od::OdError::ValueRange)
+        Err(canopen_core::od::OdError::Abort(
+            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
+        ))
     );
     assert_eq!(
         od.write(
@@ -1998,7 +1999,8 @@ fn rpdo_resync_keeps_more_than_eight_mutable_mappings() {
         assert_eq!(response.data()[0], 0x60, "download acknowledged");
     };
 
-    // Unlock 0x1600, program nine one-bit entries, then restore the count.
+    // Disable RPDO1, unlock its mapping, program nine entries and restore the count.
+    download(&mut node, [0x23, 0, 0x14, 1, 1, 2, 0, 0x80], 500);
     download(&mut node, [0x2F, 0x00, 0x16, 0x00, 0, 0, 0, 0], 1_000);
     for subindex in 1u8..=9 {
         let mut request = [0x23, 0x00, 0x16, subindex, 0, 0, 0, 0];

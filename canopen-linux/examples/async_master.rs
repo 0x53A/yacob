@@ -1,35 +1,9 @@
-//! Generic CANopen monitor example using the legacy heuristic `CanDemux`.
+//! Generic CANopen monitor example using timed SDO transfers and raw frames.
 //!
-//! Demonstrates the async master-side API:
-//! - `CanDemux` for routing CAN frames to SDO/heartbeat/PDO buffers
-//! - `SdoDriver` with `DemuxSdoPort` for SDO transfers while buffering other traffic
-//! - `upload_timed`/`download_timed` for deadline-based SDO with timeout
-//! - `NmtCommand::to_frame()` for sending NMT commands
-//! - Heartbeat monitoring via `CanDemux::recv_heartbeat()`
-//!
-//! Run with vcan_node or sensor_hub as the target:
-//!   # Terminal 1: start a node
-//!   CAN_TRANSPORT=udp cargo run --example vcan_node
-//!   # Terminal 2: start the master
-//!   CAN_TRANSPORT=udp cargo run --example async_master
-//!
-//! ## API notes
-//!
-//! `CanDemux` is appropriate here only because this example displays generic
-//! predefined-connection-set traffic. EDS-aware masters must route raw frames
-//! through exact generated device codecs instead. It can still interleave SDO
-//! operations with heartbeat monitoring. During an SDO transfer, incoming
-//! heartbeats and PDOs are buffered in the demux. After the transfer, the
-//! master drains the buffers to update its view of the network.
-//!
-//! For truly concurrent monitoring (heartbeat watchdog running independently
-//! of SDO operations), you'd need separate tasks — either using Embassy on
-//! embedded, or tokio/async-std on Linux. The CanDemux still helps by routing
-//! frames to the right consumer.
+//! Run with `CAN_TRANSPORT=udp cargo run --example vcan_node` in one terminal
+//! and `CAN_TRANSPORT=udp cargo run --example async_master` in another.
 
-#![allow(deprecated)] // This example deliberately demonstrates the legacy monitor.
-
-use canopen_core::can_router::CanDemux;
+use canopen_core::can_router::SdoPort;
 use canopen_core::cobid::{CobId, NodeId, ParsedCobId};
 use canopen_core::nmt::{NmtCommand, NmtState};
 use canopen_core::sdo::driver::{AsyncCan, NbCanAsync, SdoDriver, SdoError};
@@ -78,25 +52,41 @@ fn block_on<F: core::future::Future>(f: F) -> F::Output {
     }
 }
 
-fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: core::fmt::Debug>) {
+/// Receive one frame within the given time, including on a silent bus.
+async fn receive_before<C: AsyncCan>(
+    can: &mut C,
+    deadline: Instant,
+) -> Result<Option<CanFrame>, C::Error> {
+    let mut receive = core::pin::pin!(can.receive());
+    std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            std::task::Poll::Ready(Ok(None))
+        } else {
+            std::future::Future::poll(receive.as_mut(), cx).map(|result| result.map(Some))
+        }
+    })
+    .await
+}
+
+fn run_master<T: embedded_can::nb::Can<Frame = CanFrame>>(transport: T) {
     let clock = StdClock::new();
     let target = NodeId::new(1).unwrap();
     let sdo = SdoDriver::new(target);
 
-    // Wrap the nb::Can transport as AsyncCan, then put it in a CanDemux.
-    // The demux routes frames: SDO responses go to the SDO port, everything
-    // else (heartbeats, PDOs) goes to internal buffers.
-    let async_transport = NbCanAsync(transport);
-    let mut demux = CanDemux::new(async_transport);
+    let mut can = NbCanAsync(transport);
 
     println!("=== Async CANopen Master ===\n");
 
     // Step 1: Wait for heartbeat (proves the node is alive)
     println!("[1] Waiting for heartbeat from node {}...", target.raw());
-    let hb_result = block_on(async {
-        demux
-            .recv_heartbeat_timed(Some(target), 5_000_000, &clock)
-            .await
+    let hb_result: Result<_, T::Error> = block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(frame) = receive_before(&mut can, deadline).await? {
+            if frame.raw_id() == CobId::heartbeat(target).raw() && frame.raw_dlc() == 1 {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
     });
     match hb_result {
         Ok(Some(frame)) => {
@@ -117,19 +107,18 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
     println!("\n[2] Sending NMT Start...");
     let nmt_frame = NmtCommand::StartRemoteNode.to_frame(target.raw());
     block_on(async {
-        demux.transport_mut().transmit(&nmt_frame).await.unwrap();
+        can.transmit(&nmt_frame).await.unwrap();
     });
     std::thread::sleep(Duration::from_millis(200));
 
-    // Step 3: Read device identity using timed SDO operations through CanDemux
+    // Step 3: Read device identity using timed SDO operations
     println!("\n[3] Reading device identity (SDO with 2s timeout)...");
     block_on(async {
         let timeout_us = 2_000_000; // 2 seconds
 
-        // Create an SDO port from the demux — this filters SDO responses for our
-        // target node while buffering heartbeats/PDOs in the demux.
+        // The SDO port filters the exact response COB-ID and buffers other traffic.
         {
-            let mut port = demux.sdo_port(target);
+            let mut port = SdoPort::new(&mut can, target);
 
             // Read device type (0x1000:0) with timeout
             let mut buf = [0u8; 4];
@@ -169,23 +158,18 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
                 Ok(_) => println!("    Revision:    0x{:08X}", u32::from_le_bytes(buf)),
                 Err(e) => println!("    Revision:    error {:?}", e),
             }
-        }
-
-        // After SDO operations, check what heartbeats/PDOs arrived in the background
-        let mut hb_count = 0;
-        while let Some(frame) = demux.try_recv_heartbeat() {
-            hb_count += 1;
-            let _ = frame; // process if needed
-        }
-        let mut pdo_count = 0;
-        while let Some(frame) = demux.try_recv_pdo() {
-            pdo_count += 1;
-            let _ = frame;
-        }
-        if hb_count > 0 || pdo_count > 0 {
+            let mut heartbeat_count = 0;
+            let mut pdo_count = 0;
+            for frame in port.drain_overflow() {
+                match CobId::new(frame.raw_id()).map(CobId::parse) {
+                    Some(ParsedCobId::Heartbeat(_)) => heartbeat_count += 1,
+                    Some(ParsedCobId::Tpdo { .. } | ParsedCobId::Rpdo { .. }) => pdo_count += 1,
+                    _ => {}
+                }
+            }
             println!(
-                "    (buffered during SDO: {} heartbeats, {} PDOs)",
-                hb_count, pdo_count
+                "    (buffered during SDO: {heartbeat_count} heartbeats, {pdo_count} PDOs, {} frames dropped)",
+                port.overflow_dropped()
             );
         }
     });
@@ -194,7 +178,7 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
     println!("\n[4] SDO write/read test...");
     block_on(async {
         let timeout_us = 2_000_000;
-        let mut port = demux.sdo_port(target);
+        let mut port = SdoPort::new(&mut can, target);
 
         // Write output1 = 0x42
         match sdo
@@ -221,7 +205,7 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
     let fake_target = NodeId::new(99).unwrap();
     let fake_sdo = SdoDriver::new(fake_target);
     block_on(async {
-        let mut port = demux.sdo_port(fake_target);
+        let mut port = SdoPort::new(&mut can, fake_target);
         let start = Instant::now();
         match fake_sdo
             .upload_timed(0x1000, 0, &mut [0u8; 4], &mut port, 500_000, &clock)
@@ -244,11 +228,13 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
     while Instant::now() < monitor_end {
         // Poll the transport for one frame at a time
         block_on(async {
-            match demux.transport_mut().receive().await {
-                Ok(frame) => {
+            match receive_before(&mut can, monitor_end).await {
+                Ok(Some(frame)) => {
                     if let Some(cob) = CobId::new(frame.raw_id()) {
                         match cob.parse() {
-                            ParsedCobId::Heartbeat(node) if node == target => {
+                            ParsedCobId::Heartbeat(node)
+                                if node == target && frame.raw_dlc() == 1 =>
+                            {
                                 let state = NmtState::from_heartbeat_byte(frame.data()[0]);
                                 if state != last_state {
                                     println!("    Node {} state: {:?}", node.raw(), state);
@@ -267,7 +253,7 @@ fn run_master(transport: impl embedded_can::nb::Can<Frame = CanFrame, Error: cor
                         }
                     }
                 }
-                Err(_) => {}
+                Err(_) | Ok(None) => {}
             }
         });
         std::thread::sleep(Duration::from_millis(10));
