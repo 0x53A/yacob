@@ -1,8 +1,8 @@
 pub mod engine;
 
 pub use engine::{
-    PdoConfigSource, PdoMapping, PdoNumber, RpdoConfig, RpdoEngine, TpdoConfig, TpdoEngine,
-    TransmissionType, PDO_MAX_MAPPINGS, PDO_MAX_PAYLOAD_BITS,
+    is_stack_index, PdoMapping, PdoNumber, PdoReadView, RpdoEngine, TpdoEngine, TransmissionType,
+    PDO_MAX_MAPPINGS, PDO_MAX_PAYLOAD_BITS,
 };
 
 /// Error returned by EDS-generated remote PDO decoders.

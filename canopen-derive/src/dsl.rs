@@ -11,6 +11,22 @@ pub const PDO_MAX_PAYLOAD_BITS: usize = 64;
 /// arrays); this copy drives the parse-time entry-count check.
 pub const PDO_MAX_MAPPINGS: usize = 64;
 
+/// Default mapping capacity for newly declared `mapping = mutable` PDOs (RFC §6.3).
+pub const DEFAULT_MUTABLE_PDO_MAPPINGS: u8 = 8;
+
+/// True if `index` is a stack-owned communication object (RFC §6.1).
+pub const fn is_stack_index(index: u16) -> bool {
+    matches!(
+        index,
+        0x1001
+            | 0x1005..=0x1007
+            | 0x1014..=0x1019
+            | 0x1021..=0x1022
+            | 0x1200..=0x127F
+            | 0x1400..=0x1BFF
+    )
+}
+
 /// Top-level OD definition parsed from the macro input.
 #[derive(Debug)]
 pub struct OdDefinition {
@@ -116,17 +132,16 @@ pub struct PdoMappingDef {
     pub raw_mapping: Option<u32>,
 }
 
-/// Mutability of a PDO's mapping record (DSL: `mapping = mutable|immutable`).
+/// Mutability of a PDO's mapping record (DSL: `mapping = mutable | mutable(max = N) | immutable`).
 ///
-/// Immutable (the default) exposes the mapping entries as `const` — SDO
+/// Immutable (the default) exposes the mapping entries as `const` in flash — SDO
 /// writes are rejected, so what the PDO carries is a device invariant.
-/// Mutable is CiA 301 dynamic PDO mapping: the master may remap via the
-/// unlock protocol (write 0 to sub 0, rewrite entries, restore the count),
-/// outside Operational.
+/// Mutable is CiA 301 dynamic PDO mapping with a per-PDO capacity `max` (default 8,
+/// up to `PDO_MAX_MAPPINGS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MappingKind {
     Immutable,
-    Mutable,
+    Mutable { max: u8 },
 }
 
 /// How a PDO's COB-ID is specified in the DSL (or an imported EDS).
@@ -487,18 +502,49 @@ fn parse_pdo_def(input: ParseStream) -> Result<PdoDef> {
                 }
                 "mapping" => {
                     let kw: Ident = params.parse().map_err(|_| {
-                        params.error("expected `mapping = mutable` or `mapping = immutable`")
+                        params.error(
+                            "expected `mapping = mutable`, `mapping = mutable(max = N)`, or `mapping = immutable`",
+                        )
                     })?;
                     mapping = match kw.to_string().as_str() {
-                        "mutable" => MappingKind::Mutable,
+                        "mutable" => {
+                            let max = if params.peek(syn::token::Paren) {
+                                let max_content;
+                                parenthesized!(max_content in params);
+                                let key: Ident = max_content.parse()?;
+                                if key != "max" {
+                                    return Err(syn::Error::new(
+                                        key.span(),
+                                        format!("unknown mutable mapping option `{key}`, expected `max`"),
+                                    ));
+                                }
+                                max_content.parse::<Token![=]>()?;
+                                let max_lit: LitInt = max_content.parse()?;
+                                let max_val: u8 = max_lit.base10_parse().map_err(|_| {
+                                    syn::Error::new(
+                                        max_lit.span(),
+                                        format!("expected `max` in 1..={PDO_MAX_MAPPINGS}"),
+                                    )
+                                })?;
+                                if max_val == 0 || max_val as usize > PDO_MAX_MAPPINGS {
+                                    return Err(syn::Error::new(
+                                        max_lit.span(),
+                                        format!("mutable mapping `max` must be in 1..={PDO_MAX_MAPPINGS}"),
+                                    ));
+                                }
+                                max_val
+                            } else {
+                                DEFAULT_MUTABLE_PDO_MAPPINGS
+                            };
+                            MappingKind::Mutable { max }
+                        }
                         "immutable" => MappingKind::Immutable,
                         other => {
                             return Err(syn::Error::new(
                                 kw.span(),
                                 format!(
-                                    "unknown mapping kind `{other}`, expected `mutable` \
-                                     (CiA 301 dynamic PDO mapping, master may remap) or \
-                                     `immutable` (the default; mapping is a device invariant)"
+                                    "unknown mapping kind `{other}`, expected `mutable`, \
+                                     `mutable(max = N)`, or `immutable` (the default)"
                                 ),
                             ));
                         }
@@ -543,6 +589,19 @@ fn parse_pdo_def(input: ParseStream) -> Result<PdoDef> {
             mappings[PDO_MAX_MAPPINGS].field_name.span(),
             "a classic CANopen PDO can map at most 64 one-bit objects",
         ));
+    }
+    if let MappingKind::Mutable { max } = mapping {
+        if mappings.len() > max as usize {
+            return Err(syn::Error::new(
+                mappings[max as usize].field_name.span(),
+                format!(
+                    "{dir_ident}[{number}] has {} default mappings, which exceeds its mutable \
+                     capacity `max = {max}`; raise `mapping = mutable(max = {})`",
+                    mappings.len(),
+                    mappings.len()
+                ),
+            ));
+        }
     }
 
     input.parse::<Token![;]>()?;
@@ -988,6 +1047,74 @@ impl OdDefinition {
                     }
                 }
             }
+            // Validate standard stack-owned object shapes & access types (RFC §6.1).
+            match entry.index {
+                0x1001 => match &entry.kind {
+                    EntryKind::Var(v)
+                        if v.type_name == "u8"
+                            && matches!(v.access, AccessKind::Ro | AccessKind::Const) => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            "0x1001 (error register) is stack-owned and must be a `u8` VAR with `ro` or `const` access",
+                        ));
+                    }
+                },
+                0x1018 => match &entry.kind {
+                    EntryKind::Record(subs)
+                        if !subs.is_empty()
+                            && subs.iter().all(|s| {
+                                (1..=4).contains(&s.subindex)
+                                    && s.var.type_name == "u32"
+                                    && matches!(s.var.access, AccessKind::Ro | AccessKind::Const)
+                            }) => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            "0x1018 (identity) is stack-owned and must be a record of `u32` subindices 1..=4 with `ro` or `const` access",
+                        ));
+                    }
+                },
+                0x1005 | 0x1006 | 0x1007 | 0x1014 => match &entry.kind {
+                    EntryKind::Var(v) if v.type_name == "u32" => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            format!("0x{:04X} is stack-owned and must be a `u32` VAR", entry.index),
+                        ));
+                    }
+                },
+                0x1015 | 0x1017 => match &entry.kind {
+                    EntryKind::Var(v) if v.type_name == "u16" => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            format!("0x{:04X} is stack-owned and must be a `u16` VAR", entry.index),
+                        ));
+                    }
+                },
+                0x1019 => match &entry.kind {
+                    EntryKind::Var(v) if v.type_name == "u8" => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            "0x1019 (SYNC counter overflow) is stack-owned and must be a `u8` VAR",
+                        ));
+                    }
+                },
+                0x1016 => match &entry.kind {
+                    EntryKind::Array(a) if a.element_type == "u32" => {}
+                    EntryKind::Record(subs)
+                        if subs.iter().all(|s| s.var.type_name == "u32") => {}
+                    _ => {
+                        return Err(syn::Error::new(
+                            entry.name.span(),
+                            "0x1016 (consumer heartbeat time) is stack-owned and must be an array or record of `u32`",
+                        ));
+                    }
+                },
+                _ => {}
+            }
         }
 
         let mut generated: Vec<(u16, String)> = vec![
@@ -1053,12 +1180,42 @@ impl OdDefinition {
 
         for pdo in &self.pdos {
             for mapping in &pdo.mappings {
-                if mapping.raw_mapping.is_some() {
+                if let Some(raw) = mapping.raw_mapping {
+                    let idx = (raw >> 16) as u16;
+                    if is_stack_index(idx)
+                        && !(pdo.direction == PdoDirection::Tpdo && idx == 0x1001)
+                    {
+                        return Err(syn::Error::new(
+                            mapping.field_name.span(),
+                            format!(
+                                "stack object 0x{idx:04X} cannot be mapped into {}[{}] (RFC §6.5)",
+                                match pdo.direction {
+                                    PdoDirection::Tpdo => "tpdo",
+                                    PdoDirection::Rpdo => "rpdo",
+                                },
+                                pdo.number
+                            ),
+                        ));
+                    }
                     continue;
                 }
-                let Some(access) = self.find_var_access(&mapping.field_name) else {
+                let Some((idx, access)) = self.find_var_index_and_access(&mapping.field_name) else {
                     continue; // unknown fields are reported by codegen
                 };
+                if is_stack_index(idx) && !(pdo.direction == PdoDirection::Tpdo && idx == 0x1001) {
+                    return Err(syn::Error::new(
+                        mapping.field_name.span(),
+                        format!(
+                            "stack object `{}` (0x{idx:04X}) cannot be mapped into {}[{}] (RFC §6.5)",
+                            mapping.field_name,
+                            match pdo.direction {
+                                PdoDirection::Tpdo => "tpdo",
+                                PdoDirection::Rpdo => "rpdo",
+                            },
+                            pdo.number
+                        ),
+                    ));
+                }
                 let bad = match pdo.direction {
                     PdoDirection::Rpdo => matches!(access, AccessKind::Ro | AccessKind::Const),
                     PdoDirection::Tpdo => access == AccessKind::Wo,
@@ -1081,13 +1238,13 @@ impl OdDefinition {
         Ok(())
     }
 
-    fn find_var_access(&self, field: &Ident) -> Option<AccessKind> {
+    fn find_var_index_and_access(&self, field: &Ident) -> Option<(u16, AccessKind)> {
         self.entries.iter().find_map(|entry| match &entry.kind {
-            EntryKind::Var(var) if entry.name == *field => Some(var.access),
+            EntryKind::Var(var) if entry.name == *field => Some((entry.index, var.access)),
             EntryKind::Record(subs) => subs
                 .iter()
                 .find(|sub| sub.name == *field)
-                .map(|sub| sub.var.access),
+                .map(|sub| (entry.index, sub.var.access)),
             _ => None,
         })
     }

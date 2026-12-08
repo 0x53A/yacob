@@ -893,6 +893,7 @@ mod tests {
             max_size: None,
         }];
         impl ObjectDictionary for MiniOd {
+            type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
             fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
                 META.iter()
                     .find(|e| e.index == index && e.subindex == subindex)

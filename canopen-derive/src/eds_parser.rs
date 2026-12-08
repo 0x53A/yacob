@@ -1,6 +1,6 @@
 use crate::dsl::{
     AccessKind, CobIdSpec, EntryKind, MappingKind, OdDefinition, OdEntry, PdoDef, PdoDirection,
-    PdoMappingDef, SubEntry, VarDef, PDO_MAX_MAPPINGS,
+    PdoMappingDef, SubEntry, VarDef, DEFAULT_MUTABLE_PDO_MAPPINGS, PDO_MAX_MAPPINGS,
 };
 use proc_macro2::Span;
 use syn::parse::{Parse, ParseStream};
@@ -457,12 +457,12 @@ fn extract_pdos(
         )?;
 
         // Read mapping count from mapping sub0
-        let map_count =
-            parse_pdo_mapping_count(get_section_props(&format!("{:04X}sub0", map_idx)), map_idx)?;
-
-        let mapping = mapping_kind_from_access(
-            get_section_props(&format!("{:04X}sub0", map_idx))
-                .and_then(|props| get_prop(props, "AccessType")),
+        let sub0_props = get_section_props(&format!("{:04X}sub0", map_idx));
+        let map_count = parse_pdo_mapping_count(sub0_props, map_idx)?;
+        let mapping = mapping_kind_from_eds(
+            sub0_props,
+            map_count,
+            implemented_mapping_sub_count(sections, map_idx),
         );
 
         // Read mappings
@@ -527,12 +527,12 @@ fn extract_pdos(
             "event timer",
         )?;
 
-        let map_count =
-            parse_pdo_mapping_count(get_section_props(&format!("{:04X}sub0", map_idx)), map_idx)?;
-
-        let mapping = mapping_kind_from_access(
-            get_section_props(&format!("{:04X}sub0", map_idx))
-                .and_then(|props| get_prop(props, "AccessType")),
+        let sub0_props = get_section_props(&format!("{:04X}sub0", map_idx));
+        let map_count = parse_pdo_mapping_count(sub0_props, map_idx)?;
+        let mapping = mapping_kind_from_eds(
+            sub0_props,
+            map_count,
+            implemented_mapping_sub_count(sections, map_idx),
         );
 
         let mut mappings = Vec::new();
@@ -658,14 +658,52 @@ fn validate_pdo_transmission_type(
     Ok(())
 }
 
-/// Map an EDS mapping-record AccessType to mapping mutability. `ro` and
-/// `const` both mean immutable; `rw`/`rww`/`rwr` mean CiA 301 dynamic
-/// mapping. A missing mapping section or AccessType stays mutable so
-/// comm-only placeholder PDOs remain remappable at runtime.
-fn mapping_kind_from_access(access: Option<String>) -> MappingKind {
+/// Count how many mapping subindices (`1..=PDO_MAX_MAPPINGS`) are declared for `map_idx`.
+fn implemented_mapping_sub_count(
+    sections: &[(String, Vec<(String, String)>)],
+    map_idx: u16,
+) -> u8 {
+    let mut highest = 0u8;
+    for (section, _) in sections {
+        if let Some((idx, Some(sub))) = parse_section_index(section) {
+            if idx == map_idx && sub >= 1 && (sub as usize) <= PDO_MAX_MAPPINGS {
+                highest = highest.max(sub);
+            }
+        }
+    }
+    highest
+}
+
+/// Map an EDS mapping-record AccessType + implemented capacity + `HighLimit` to
+/// [`MappingKind`] (RFC §6.3).
+fn mapping_kind_from_eds(
+    sub0_props: Option<&Vec<(String, String)>>,
+    active_count: u8,
+    implemented_subs: u8,
+) -> MappingKind {
+    let access = sub0_props.and_then(|props| get_prop(props, "AccessType"));
     match access.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("ro") | Some("const") => MappingKind::Immutable,
-        _ => MappingKind::Mutable,
+        _ => {
+            let high_limit = sub0_props
+                .and_then(|props| get_prop(props, "HighLimit"))
+                .and_then(|v| parse_int(&v))
+                .and_then(|v| u8::try_from(v).ok())
+                .map(|v| v.min(PDO_MAX_MAPPINGS as u8));
+            let base_cap = if implemented_subs > 0 {
+                match high_limit {
+                    Some(hl) if hl < implemented_subs => hl,
+                    _ => implemented_subs,
+                }
+            } else {
+                high_limit.unwrap_or(DEFAULT_MUTABLE_PDO_MAPPINGS)
+            };
+            let max = base_cap
+                .max(active_count)
+                .max(1)
+                .min(PDO_MAX_MAPPINGS as u8);
+            MappingKind::Mutable { max }
+        }
     }
 }
 
@@ -827,6 +865,28 @@ fn parse_var_entry(
         } else {
             None
         }
+    } else if _index == 0x1014
+        && subindex == 0
+        && default_str.to_ascii_uppercase().contains("$NODEID")
+    {
+        let upper = default_str.trim().to_ascii_uppercase();
+        let offset_str = upper
+            .strip_prefix("$NODEID+")
+            .or_else(|| upper.strip_suffix("+$NODEID"))
+            .map(str::trim)
+            .ok_or_else(|| {
+                format!(
+                    "unsupported $NODEID expression `{}` at 0x1014:00",
+                    default_str.trim()
+                )
+            })?;
+        let offset = parse_int(offset_str).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| {
+            format!(
+                "invalid $NODEID offset `{}` at 0x1014:00",
+                default_str.trim()
+            )
+        })?;
+        Some(syn::parse_str::<syn::Expr>(&format!("node_id + 0x{offset:X}")).map_err(|e| e.to_string())?)
     } else {
         let normalized = normalize_default(&default_str, data_type_code).ok_or_else(|| {
             format!(

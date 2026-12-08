@@ -71,6 +71,7 @@ pub enum LssEvent {
 pub struct LssSlave {
     identity: LssIdentity,
     node_id: u8,
+    pending_node_id: Option<crate::cobid::NodeId>,
     mode: LssMode,
     /// Selective switch progress: number of consecutive matching requests
     /// (vendor, product, revision) received so far.
@@ -83,10 +84,15 @@ impl LssSlave {
         Self {
             identity,
             node_id,
+            pending_node_id: None,
             mode: LssMode::Waiting,
             selective_step: 0,
             pending_event: None,
         }
+    }
+
+    pub const fn identity(&self) -> LssIdentity {
+        self.identity
     }
 
     pub const fn mode(&self) -> LssMode {
@@ -95,6 +101,10 @@ impl LssSlave {
 
     pub const fn node_id(&self) -> u8 {
         self.node_id
+    }
+
+    pub(crate) fn take_pending_node_id(&mut self) -> Option<crate::cobid::NodeId> {
+        self.pending_node_id.take()
     }
 
     pub(crate) fn reset_selection(&mut self) {
@@ -112,6 +122,16 @@ impl LssSlave {
     /// Selective switching is serviced only in Waiting mode; once selected,
     /// the slave ignores further selection requests until switched back.
     pub fn process(&mut self, frame: &CanFrame) -> Option<CanFrame> {
+        self.process_with_validator(frame, |_| true)
+    }
+
+    /// Like [`process`](Self::process), but calls `validate_node_id` before accepting
+    /// a `CONFIGURE_NODE_ID` request (RFC §10.4 provisional node-ID validation).
+    pub fn process_with_validator(
+        &mut self,
+        frame: &CanFrame,
+        mut validate_node_id: impl FnMut(crate::cobid::NodeId) -> bool,
+    ) -> Option<CanFrame> {
         if frame.raw_id() != LSS_REQUEST_COB || frame.raw_dlc() < 8 {
             return None;
         }
@@ -174,13 +194,19 @@ impl LssSlave {
                 let new_id = data[1];
                 let mut resp = [0u8; 8];
                 resp[0] = cs::CONFIGURE_NODE_ID;
-                if new_id >= 1 && new_id <= 127 {
-                    self.node_id = new_id;
-                    resp[1] = 0; // success
-                    self.pending_event = Some(LssEvent::NodeIdConfigured(new_id));
+                if let Some(valid_id) = crate::cobid::NodeId::new(new_id) {
+                    if validate_node_id(valid_id) {
+                        self.node_id = new_id;
+                        self.pending_node_id = Some(valid_id);
+                        resp[1] = 0; // success
+                        self.pending_event = Some(LssEvent::NodeIdConfigured(new_id));
+                    } else {
+                        resp[1] = 1; // rejected (COB-ID collision with defaults)
+                    }
                 } else if new_id == 0xFF {
                     // "unconfigured" — valid per CiA 305
                     self.node_id = new_id;
+                    self.pending_node_id = None;
                     resp[1] = 0;
                     self.pending_event = Some(LssEvent::NodeIdConfigured(new_id));
                 } else {

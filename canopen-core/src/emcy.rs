@@ -116,8 +116,11 @@ pub mod error_register {
 /// [`dropped`](Self::dropped).
 pub struct EmcyProducer {
     node_id: NodeId,
+    cob_id: crate::comm::CobIdSource,
+    inhibit_100us: u16,
+    last_sent_us: Option<u64>,
     error_register: u8,
-    pending: heapless::Deque<CanFrame, 4>,
+    pending: heapless::Deque<[u8; 8], 4>,
     dropped: u32,
 }
 
@@ -125,10 +128,70 @@ impl EmcyProducer {
     pub const fn new(node_id: NodeId) -> Self {
         Self {
             node_id,
+            cob_id: crate::comm::CobIdSource::NodeRelative {
+                base: 0x080,
+                flags: 0,
+            },
+            inhibit_100us: 0,
+            last_sent_us: None,
             error_register: 0,
             pending: heapless::Deque::new(),
             dropped: 0,
         }
+    }
+
+    pub fn set_node_id(&mut self, node_id: NodeId) {
+        self.node_id = node_id;
+    }
+
+    pub const fn cob_id_source(&self) -> crate::comm::CobIdSource {
+        self.cob_id
+    }
+
+    pub fn set_cob_id(&mut self, cob_id: crate::comm::CobIdSource) {
+        self.cob_id = cob_id;
+        if !self.is_enabled() {
+            self.pending.clear();
+        }
+    }
+
+    /// True if EMCY is enabled and the `0x1015` inhibit interval has elapsed since the last send.
+    pub fn can_transmit(&self, now_us: u64) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        if self.inhibit_100us == 0 {
+            return true;
+        }
+        match self.last_sent_us {
+            None => true,
+            Some(last) => now_us.wrapping_sub(last) >= (self.inhibit_100us as u64) * 100,
+        }
+    }
+
+    /// Record that an EMCY frame was transmitted at `now_us` (for `0x1015` inhibit enforcement).
+    pub fn confirm_sent(&mut self, now_us: u64) {
+        self.last_sent_us = Some(now_us);
+    }
+
+    pub const fn resolved_cob_id(&self) -> u16 {
+        self.cob_id.cob_id(self.node_id)
+    }
+
+    pub const fn resolved_cob_id_raw(&self) -> u32 {
+        self.cob_id.resolve(self.node_id)
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.cob_id.is_enabled(self.node_id)
+    }
+
+    pub const fn inhibit_100us(&self) -> u16 {
+        self.inhibit_100us
+    }
+
+    pub fn set_inhibit_100us(&mut self, inhibit_100us: u16) {
+        self.inhibit_100us = inhibit_100us;
     }
 
     /// Number of pending EMCY frames discarded because the queue was full.
@@ -136,12 +199,21 @@ impl EmcyProducer {
         self.dropped
     }
 
-    fn queue(&mut self, frame: CanFrame) {
+    fn queue_emcy(&mut self, error_code: u16, vendor_data: &[u8]) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mut data = [0u8; 8];
+        data[0] = (error_code & 0xFF) as u8;
+        data[1] = (error_code >> 8) as u8;
+        data[2] = self.error_register;
+        let vlen = vendor_data.len().min(5);
+        data[3..3 + vlen].copy_from_slice(&vendor_data[..vlen]);
         if self.pending.is_full() {
             self.pending.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
-        let _ = self.pending.push_back(frame);
+        let _ = self.pending.push_back(data);
     }
 
     /// Current error register value (for OD 0x1001 reads).
@@ -153,12 +225,7 @@ impl EmcyProducer {
     /// queues an EMCY frame with the given error code and optional vendor data.
     pub fn set_error(&mut self, error_code: u16, register_bits: u8, vendor_data: &[u8]) {
         self.error_register |= register_bits | error_register::GENERIC;
-        self.queue(build_emcy_frame(
-            self.node_id,
-            error_code,
-            self.error_register,
-            vendor_data,
-        ));
+        self.queue_emcy(error_code, vendor_data);
     }
 
     /// Clear error register bits and queue an error-reset EMCY (code 0x0000)
@@ -188,17 +255,13 @@ impl EmcyProducer {
             self.error_register = 0;
         }
         if self.error_register != before {
-            self.queue(build_emcy_frame(
-                self.node_id,
-                EmcyErrorCode::NoError as u16,
-                self.error_register,
-                &[],
-            ));
+            self.queue_emcy(EmcyErrorCode::NoError as u16, &[]);
         }
     }
 
     pub(crate) fn reset(&mut self, clear_errors: bool) {
         self.pending.clear();
+        self.last_sent_us = None;
         if clear_errors {
             self.error_register = 0;
         }
@@ -211,22 +274,29 @@ impl EmcyProducer {
     /// "healthy" outright.
     pub fn clear_all(&mut self) {
         self.error_register = 0;
-        self.queue(build_emcy_frame(
-            self.node_id,
-            EmcyErrorCode::NoError as u16,
-            0,
-            &[],
-        ));
+        self.queue_emcy(EmcyErrorCode::NoError as u16, &[]);
     }
 
     /// Take the oldest pending EMCY frame to transmit, if any.
+    ///
+    /// Frames are stamped with the current resolved COB-ID at transmit time so
+    /// relocating `0x1014` never emits a queued frame on a stale COB-ID.
     pub fn take_pending(&mut self) -> Option<CanFrame> {
-        self.pending.pop_front()
+        if !self.is_enabled() {
+            self.pending.clear();
+            return None;
+        }
+        let data = self.pending.pop_front()?;
+        CanFrame::new(self.resolved_cob_id(), &data)
     }
 
     /// Inspect the oldest announcement without consuming it before acceptance.
-    pub(crate) fn peek_pending(&self) -> Option<&CanFrame> {
-        self.pending.front()
+    pub(crate) fn peek_pending(&self) -> Option<CanFrame> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let data = self.pending.front()?;
+        CanFrame::new(self.resolved_cob_id(), data)
     }
 }
 

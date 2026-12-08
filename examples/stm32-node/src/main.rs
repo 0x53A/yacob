@@ -192,7 +192,7 @@ async fn protocol_task() {
 
     loop {
         ticker.next().await;
-        NODE.with(|node| node.process(&mut transport, &clock));
+        NODE.with(|node| node.process(&mut transport, &clock, &mut ()));
     }
 }
 

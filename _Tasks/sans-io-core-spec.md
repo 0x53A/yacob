@@ -30,6 +30,14 @@
 - The initial Phase 2a.1 change enforces disabled-PDO mapping writes on the
   existing SDO path. The composed storage cut will share these checks with
   local writes and deployment replay.
+- Phase 2a.1 (stack-owned comm store): `CommStorage::defaults(&'static CommDefaults)`
+  and `CommStorage::restore_defaults(&mut self, &'static CommDefaults)` take
+  `OD::COMM_DEFAULTS` explicitly rather than encoding `OD` in the storage type,
+  allowing `FixedCommStorage` on stable Rust without `PhantomData<OD>`. Scalar
+  communication parameters (`0x1005`–`0x1007`, `0x1014`–`0x1015`, `0x1017`,
+  `0x1019`) live in `Node`'s core structs and are restored alongside `CommStorage`
+  from `OD::COMM_DEFAULTS` on reset. `NodeConfig` drops the `tpdo`/`rpdo`/`sdo_servers`
+  arrays (now sourced from `OD::COMM_DEFAULTS`).
 
 ## 1. Goal and scope
 

@@ -1,9 +1,8 @@
 use canopen_core::cobid::NodeId;
-use canopen_core::nmt::NmtState;
-use canopen_core::od::*;
+use canopen_core::node::NodeConfig;
 use canopen_core::sdo::driver::AsyncCan;
-use canopen_core::sdo::server::SdoServer;
-use canopen_core::transport::CanFrame;
+use canopen_core::time::Clock;
+use canopen_core::transport::{CanFrame, MailboxTransport};
 use canopen_derive::{object_dictionary, sdo_client_from_eds};
 
 // Server-side OD (what the remote node has)
@@ -30,10 +29,17 @@ sdo_client_from_eds! {
     pub struct NamesClient = "tests/test_sdo_client_names.eds";
 }
 
-// Mock async CAN that connects client to server
+struct ZeroClock;
+impl Clock for ZeroClock {
+    fn now_us(&self) -> u64 {
+        0
+    }
+}
+
+// Mock async CAN that connects client to a real ServerOdNode
 struct MockCan {
-    server: SdoServer,
-    od: ServerOd,
+    node: ServerOdNode,
+    transport: MailboxTransport<8, 8>,
     pending: Option<CanFrame>,
 }
 
@@ -42,9 +48,15 @@ impl MockCan {
         let mut od = ServerOd::new();
         od.statusword = 0x1234;
         od.device_name.push_str("TestDev").unwrap();
+        let node_id = NodeId::new(1).unwrap();
+        let mut node = ServerOdNode::new(NodeConfig::from_od(&od, node_id), od);
+        let mut transport = MailboxTransport::new();
+        // Boot the node into Pre-Operational and drain the boot-up frame.
+        node.process(&mut transport, &ZeroClock, &mut ());
+        while transport.next_to_transmit().is_some() {}
         Self {
-            server: SdoServer::new(),
-            od,
+            node,
+            transport,
             pending: None,
         }
     }
@@ -57,23 +69,10 @@ impl AsyncCan for MockCan {
     type Error = MockErr;
 
     async fn transmit(&mut self, frame: &CanFrame) -> Result<(), MockErr> {
-        let mut req = [0u8; 8];
-        req.copy_from_slice(frame.data());
-        let mut resp = [0u8; 8];
-        let mut events: heapless::Deque<OdEvent, 16> = heapless::Deque::new();
-        if self
-            .server
-            .process(
-                &req,
-                &mut self.od,
-                &mut resp,
-                &mut events,
-                NmtState::Operational,
-                0,
-            )
-            .is_ok()
-        {
-            self.pending = CanFrame::new(0x580 + 1, &resp);
+        let _ = self.transport.store_received(*frame);
+        self.node.process(&mut self.transport, &ZeroClock, &mut ());
+        if let Some(resp) = self.transport.next_to_transmit() {
+            self.pending = Some(resp);
         }
         Ok(())
     }
@@ -140,7 +139,7 @@ fn typed_client_write_u16() {
             .await
             .unwrap();
     });
-    assert_eq!(can.od.controlword, 0xBEEF);
+    assert_eq!(can.node.od().controlword, 0xBEEF);
 }
 
 #[test]

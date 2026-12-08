@@ -452,6 +452,7 @@ mod tests {
     ];
 
     impl ObjectDictionary for DcfTestOd {
+        type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             DCF_TEST_META
                 .iter()

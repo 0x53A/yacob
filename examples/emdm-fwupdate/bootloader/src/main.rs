@@ -368,9 +368,6 @@ async fn updater(spawner: Spawner, boot_meta: MetaRecord, slots_used: usize) -> 
 
     let node_id = NodeId::new(fw::NODE_ID).expect("node id in range");
     let mut od = BootOd::new();
-    od.vendor_id = fw::VENDOR_ID;
-    od.product_code = fw::PRODUCT_CODE_BOOTLOADER;
-    od.serial_number = fw::hal::serial_from_uid();
     od.app_base = fw::APP_BASE;
     od.app_capacity = fw::APP_SIZE;
     od.flash_status = flash_status::IDLE;
@@ -382,6 +379,12 @@ async fn updater(spawner: Spawner, boot_meta: MetaRecord, slots_used: usize) -> 
         NodeConfig {
             heartbeat_interval_ms: 500,
             auto_start: true,
+            identity: canopen_core::lss::LssIdentity {
+                vendor_id: fw::VENDOR_ID,
+                product_code: fw::PRODUCT_CODE_BOOTLOADER,
+                revision: 1,
+                serial: fw::hal::serial_from_uid(),
+            },
             ..NodeConfig::from_od(&od, node_id)
         },
         od,
@@ -606,7 +609,7 @@ async fn protocol_task() -> ! {
     let mut transport = ChannelTransport;
     let clock = EmbassyClock;
     loop {
-        NODE.with(|node| node.process(&mut transport, &clock));
+        NODE.with(|node| node.process(&mut transport, &clock, &mut ()));
         Timer::after(Duration::from_millis(1)).await;
     }
 }

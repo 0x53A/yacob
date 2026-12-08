@@ -289,6 +289,17 @@ object_dictionary! {
     }
 }
 
+object_dictionary! {
+    pub struct ReviewTwoSdoOd {
+        [0x2000] command: u8 = 0, rw, pdo;
+        [0x2001] blob: domain<16>, rw;
+        rpdo[1](transmission_type = sync_acyclic, deadline = 100ms) {
+            command,
+        };
+        sdo_server[2](cob_rx = node_id + 0x640, cob_tx = node_id + 0x5c0);
+    }
+}
+
 fn make_node() -> Node<ReviewOd, 0, 1> {
     let od = ReviewOd::new();
     let config = NodeConfig {
@@ -303,11 +314,11 @@ fn stop_start_batch_must_discard_previous_command() {
     let mut node = make_node();
     let mut transport = MailboxTransport::<16, 16>::new();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut transport, &clock);
+    node.process(&mut transport, &clock, &mut ());
     transport
         .store_received(CanFrame::new(0x201, &[42]).unwrap())
         .unwrap();
-    node.process(&mut transport, &clock);
+    node.process(&mut transport, &clock, &mut ());
     assert_eq!(node.od().command, 0);
     transport
         .store_received(NmtCommand::StopRemoteNode.to_frame(1))
@@ -318,7 +329,7 @@ fn stop_start_batch_must_discard_previous_command() {
     transport
         .store_received(CanFrame::new(0x80, &[]).unwrap())
         .unwrap();
-    node.process(&mut transport, &clock);
+    node.process(&mut transport, &clock, &mut ());
     assert_eq!(
         node.od().command,
         0,
@@ -356,18 +367,18 @@ fn sdo_response_must_survive_temporary_tx_refusal() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = true;
     can.rx
         .push_back(CanFrame::new(0x601, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = false;
     clock.0.set(1);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(can.tx.iter().any(|f| f.raw_id() == 0x581));
     let count = can.tx.len();
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.tx.len(), count, "accepted response was sent twice");
 }
 
@@ -378,32 +389,23 @@ fn queue_sdo(can: &mut RefusingCan, data: [u8; 8]) {
 #[test]
 fn sdo_writes_are_ignored_while_stopped_or_initializing_on_all_channels() {
     for command in [2, 129, 130] {
-        let od = ReviewOd::new();
-        let base = NodeConfig::from_od(&od, node_id());
+        let od = ReviewTwoSdoOd::new();
         let config = NodeConfig {
-            node_id: base.node_id,
-            identity: base.identity,
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: base.tpdo,
-            rpdo: base.rpdo,
-            sdo_servers: [canopen_core::sdo::SdoServerConfig {
-                number: 2,
-                cob_rx: 0x641,
-                cob_tx: 0x5c1,
-            }],
+            ..NodeConfig::from_od(&od, node_id())
         };
-        let mut node: Node<ReviewOd, 0, 1, 1> = Node::new(config, od);
+        let mut node: Node<ReviewTwoSdoOd, 0, 1, 1> = Node::new(config, od);
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         can.rx.push_back(CanFrame::new(0, &[command, 1]).unwrap());
         for id in [0x601, 0x641] {
             can.rx
                 .push_back(CanFrame::new(id, &[0x2f, 0, 0x20, 0, 42, 0, 0, 0]).unwrap());
         }
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(node.od().command, 0, "NMT command {command}");
         assert!(!can.tx.iter().any(|f| matches!(f.raw_id(), 0x581 | 0x5c1)));
     }
@@ -414,15 +416,15 @@ fn stop_start_discards_refused_sdo_response() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = true;
     queue_sdo(&mut can, [0x40, 0, 0x20, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.rx.push_back(NmtCommand::StopRemoteNode.to_frame(1));
     can.rx.push_back(NmtCommand::StartRemoteNode.to_frame(1));
     can.refuse = false;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(!can.tx.iter().any(|f| f.raw_id() == 0x581));
 }
 
@@ -432,9 +434,9 @@ fn stop_start_cancels_segmented_download_but_preoperational_preserves_it() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         queue_sdo(&mut can, [0x21, 1, 0x20, 0, 2, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         can.rx
             .push_back(CanFrame::new(0, &[if stop { 2 } else { 128 }, 1]).unwrap());
@@ -442,7 +444,7 @@ fn stop_start_cancels_segmented_download_but_preoperational_preserves_it() {
             can.rx.push_back(NmtCommand::StartRemoteNode.to_frame(1));
         }
         queue_sdo(&mut can, [0x0b, 42, 43, 0, 0, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let reply = can.tx.iter().find(|f| f.raw_id() == 0x581).unwrap();
         assert_eq!(reply.data()[0], if stop { 0x80 } else { 0x20 });
         assert_eq!(
@@ -457,12 +459,12 @@ fn empty_upload_roundtrips_as_zero_bytes() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     let mut client = SdoClient::<16>::new(node_id());
     can.rx.push_back(client.start_upload(0x2001, 0));
     for _ in 0..3 {
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let frame = can.tx.remove(0);
         match client.process_response(frame.data().try_into().unwrap()) {
             SdoClientResult::SendNext(frame) => can.rx.push_back(frame),
@@ -482,12 +484,12 @@ fn segmented_download_rejects_declared_length_mismatch_without_commit() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         queue_sdo(&mut can, [0x21, 1, 0x20, 0, declared, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         queue_sdo(&mut can, [0x0b, 42, 43, 0, 0, 0, 0, 0]); // final, two bytes
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(can.tx[0].data()[0], 0x80, "declared {declared}");
         assert!(node.od().blob.is_empty());
         assert!(node.next_event().is_none());
@@ -499,14 +501,14 @@ fn server_abort_does_not_leave_previous_download_alive() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0x21, 1, 0x20, 0, 2, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0x40, 0xff, 0xff, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.tx.last().unwrap().data()[0], 0x80);
     queue_sdo(&mut can, [0x0b, 42, 43, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.tx.last().unwrap().data()[0], 0x80);
     assert!(node.od().blob.is_empty());
 }
@@ -521,11 +523,11 @@ fn download_unknown_size_and_zero_size_remain_distinct() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         queue_sdo(&mut can, [init, 1, 0x20, 0, declared, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         queue_sdo(&mut can, segment);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(can.tx.last().unwrap().data()[0], 0x20);
         assert_eq!(node.od().blob.as_slice(), expected);
     }
@@ -536,13 +538,13 @@ fn refused_emcy_remains_pending_until_accepted() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     node.set_error(0x1000, 1, &[]);
     can.refuse = true;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = false;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.tx.iter().filter(|f| f.raw_id() == 0x81).count(), 1);
 }
 
@@ -556,12 +558,12 @@ fn stopped_node_defers_emcy_but_keeps_heartbeat_running() {
         let mut node: Node<ReviewOd, 0, 1> = Node::new(config, od);
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         node.set_error(0x1000, 1, &[]);
         can.rx.push_back(NmtCommand::StopRemoteNode.to_frame(1));
         clock.0.set(1_000);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert!(!can.tx.iter().any(|f| f.raw_id() == 0x81));
         assert_eq!(node.error_register(), 1);
         assert!(can
@@ -571,10 +573,10 @@ fn stopped_node_defers_emcy_but_keeps_heartbeat_running() {
 
         // Error history remains queued, including an error reset during Stop.
         node.clear_error(1);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert!(!can.tx.iter().any(|f| f.raw_id() == 0x81));
         can.rx.push_back(CanFrame::new(0, &[resume, 1]).unwrap());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let codes: Vec<_> = can
             .tx
             .iter()
@@ -594,19 +596,19 @@ fn reset_tick_does_not_emit_a_periodic_heartbeat_as_a_second_bootup() {
         let mut node: Node<ReviewOd, 0, 1> = Node::new(config, od);
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         node.set_error(0x1000, 1, &[]);
         clock.0.set(1_000);
         can.rx.push_back(CanFrame::new(0, &[command, 1]).unwrap());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert!(can.tx.is_empty(), "traffic before reset boot: {:?}", can.tx);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(can.tx.iter().filter(|f| f.raw_id() == 0x701).count(), 1);
         assert_eq!(can.tx[0].data(), &[0]);
         assert_eq!(can.tx.len(), 1, "pending EMCY must not survive reset");
         clock.0.set(2_000);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(can.tx.last().unwrap().data(), &[127]);
     }
 }
@@ -617,23 +619,23 @@ fn queued_nmt_start_cannot_skip_reset_initialization() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         can.rx.push_back(CanFrame::new(0, &[command, 1]).unwrap());
         can.rx.push_back(NmtCommand::StartRemoteNode.to_frame(1));
         queue_sdo(&mut can, [0x2f, 0, 0x20, 0, 42, 0, 0, 0]);
         can.rx.push_back(CanFrame::new(0x201, &[99]).unwrap());
         can.rx.push_back(CanFrame::new(0x80, &[]).unwrap());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(node.state(), canopen_core::nmt::NmtState::Initializing);
         assert_eq!(node.od().command, 0);
         assert!(can.tx.is_empty());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(node.state(), canopen_core::nmt::NmtState::Operational);
         assert_eq!(node.od().command, 0);
         // A fresh request after the automatic boot/start is accepted.
         queue_sdo(&mut can, [0x2f, 0, 0x20, 0, 43, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(node.od().command, 43);
     }
 }
@@ -647,15 +649,15 @@ fn heartbeat_retries_immediately_with_current_nmt_state() {
     let mut node: Node<ReviewOd, 0, 1> = Node::new(config, od);
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = true;
     clock.0.set(1_000);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = false;
     can.rx.push_back(CanFrame::new(0, &[2, 1]).unwrap());
     clock.0.set(1_001);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let heartbeat = can.tx.iter().find(|f| f.raw_id() == 0x701).unwrap();
     assert_eq!(heartbeat.data(), &[4]);
 }
@@ -666,10 +668,10 @@ fn malformed_nmt_lengths_cannot_change_state() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let data = [2, 1, 0, 0, 0, 0, 0, 0];
         can.rx.push_back(CanFrame::new(0, &data[..len]).unwrap());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         assert_eq!(
             node.state(),
             if len == 2 {
@@ -692,21 +694,23 @@ object_dictionary! {
 fn malformed_heartbeat_lengths_cannot_refresh_consumer() {
     use canopen_core::heartbeat::HeartbeatMonitorState;
     for len in 0..=8 {
-        let mut od = HeartbeatReviewOd::new();
-        od.consumers[0] = (2 << 16) | 200;
+        let od = HeartbeatReviewOd::new();
         let config = NodeConfig::from_od(&od, node_id());
         let mut node: Node<HeartbeatReviewOd, 0, 0> = Node::new(config, od);
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
+        node.process(&mut can, &clock, &mut ());
+        node.write_local(0x1016, 1, &((2u32 << 16) | 200).to_le_bytes())
+            .unwrap();
         can.rx.push_back(CanFrame::new(0x702, &[5]).unwrap());
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let data = [5, 0, 0, 0, 0, 0, 0, 0];
         can.rx
             .push_back(CanFrame::new(0x702, &data[..len]).unwrap());
         clock.0.set(190_000);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         clock.0.set(200_001);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         let state = node.heartbeat_status(NodeId::new(2).unwrap());
         if len == 1 {
             assert!(state.is_alive());
@@ -739,7 +743,6 @@ object_dictionary! {
 
 #[test]
 fn sdo_pdo_identifiers_reject_unsupported_bits_without_mutating_configuration() {
-    use canopen_core::od::ObjectDictionary;
     for index in [0x1400u16, 0x1800] {
         for bit in 11..=29 {
             for disabled in [0, 0x8000_0000u32] {
@@ -748,13 +751,13 @@ fn sdo_pdo_identifiers_reject_unsupported_bits_without_mutating_configuration() 
                 let mut node: Node<MappingReviewOd, 1, 1> = Node::new(config, od);
                 let mut can = RefusingCan::default();
                 let clock = TestClock(Cell::new(0));
-                node.process(&mut can, &clock);
+                node.process(&mut can, &clock, &mut ());
                 let mut before = [0; 4];
-                node.od().read(index, 1, &mut before).unwrap();
+                node.read_local(index, 1, &mut before).unwrap();
                 let mut request = [0x23, index as u8, (index >> 8) as u8, 1, 0, 0, 0, 0];
                 request[4..].copy_from_slice(&(disabled | (1 << bit) | 0x321).to_le_bytes());
                 queue_sdo(&mut can, request);
-                node.process(&mut can, &clock);
+                node.process(&mut can, &clock, &mut ());
                 let response = can
                     .tx
                     .iter()
@@ -764,7 +767,7 @@ fn sdo_pdo_identifiers_reject_unsupported_bits_without_mutating_configuration() 
                 assert_eq!(response.data()[0], 0x80, "accepted bit {bit} at {index:x}");
                 assert_eq!(&response.data()[4..], &0x0609_0030u32.to_le_bytes());
                 let mut after = [0; 4];
-                node.od().read(index, 1, &mut after).unwrap();
+                node.read_local(index, 1, &mut after).unwrap();
                 assert_eq!(after, before);
                 assert!(node.next_event().is_none());
             }
@@ -774,49 +777,58 @@ fn sdo_pdo_identifiers_reject_unsupported_bits_without_mutating_configuration() 
 
 #[test]
 fn mapping_activation_rejects_missing_ineligible_and_wrong_direction_objects() {
-    use canopen_core::od::ObjectDictionary;
     for map_index in [0x1600u16, 0x1a00] {
+        let comm_index = map_index - 0x200;
+        let disable_cob: u32 = if map_index == 0x1600 {
+            0x8000_0201
+        } else {
+            0x8000_0181
+        };
         let wrong_direction = if map_index == 0x1600 {
             0x2002_0008
         } else {
             0x2003_0008
         };
         for descriptor in [0xffff_0008u32, 0x2000_0108, 0x2001_0008, 0x2000_0009, 0x2000_0000, wrong_direction] {
-            let mut od = MappingReviewOd::new();
-            od.write(map_index, 0, &[0]).unwrap();
-            od.write(map_index, 1, &descriptor.to_le_bytes()).unwrap();
-            assert!(od.write(map_index, 0, &[1]).is_err());
-            let mut count = [99];
-            od.read(map_index, 0, &mut count).unwrap();
-            assert_eq!(count, [0]);
-
+            let od = MappingReviewOd::new();
             let config = NodeConfig::from_od(&od, node_id());
             let mut node: Node<MappingReviewOd, 1, 1> = Node::new(config, od);
             let mut can = RefusingCan::default();
             let clock = TestClock(Cell::new(0));
-            node.process(&mut can, &clock);
+            node.process(&mut can, &clock, &mut ());
             can.tx.clear();
-            let comm_index = map_index - 0x200;
-            let id_upper = if map_index == 0x1600 { 2 } else { 1 };
-            let id_lower = if map_index == 0x1600 { 1 } else { 0x81 };
-            queue_sdo(&mut can, [0x23, comm_index as u8, (comm_index >> 8) as u8, 1, id_lower, id_upper, 0, 0x80]);
-            node.process(&mut can, &clock);
-            assert_eq!(can.tx.last().unwrap().data()[0], 0x60);
-            can.tx.clear();
+
+            // Disable PDO, unlock mapping, write bad descriptor via write_local
+            node.write_local(comm_index, 1, &disable_cob.to_le_bytes())
+                .unwrap();
+            node.write_local(map_index, 0, &[0]).unwrap();
+            node.write_local(map_index, 1, &descriptor.to_le_bytes())
+                .unwrap();
+            assert!(node.write_local(map_index, 0, &[1]).is_err());
+            let mut count = [99];
+            node.read_local(map_index, 0, &mut count).unwrap();
+            assert_eq!(count, [0]);
+
+            // Same activation over SDO aborts with 0x0604_0041
             queue_sdo(
                 &mut can,
                 [0x2f, map_index as u8, (map_index >> 8) as u8, 0, 1, 0, 0, 0],
             );
-            node.process(&mut can, &clock);
+            node.process(&mut can, &clock, &mut ());
             let frame = can.tx.iter().find(|f| f.raw_id() == 0x581).unwrap();
             assert_eq!(frame.data()[0], 0x80);
             assert_eq!(&frame.data()[4..], &0x0604_0041u32.to_le_bytes());
         }
-        let mut od = MappingReviewOd::new();
-        od.write(map_index, 0, &[0]).unwrap();
-        od.write(map_index, 1, &0x2000_0008u32.to_le_bytes())
+        // Valid descriptor succeeds
+        let od = MappingReviewOd::new();
+        let mut node: Node<MappingReviewOd, 1, 1> =
+            Node::new(NodeConfig::from_od(&od, node_id()), od);
+        node.write_local(comm_index, 1, &disable_cob.to_le_bytes())
             .unwrap();
-        od.write(map_index, 0, &[1]).unwrap();
+        node.write_local(map_index, 0, &[0]).unwrap();
+        node.write_local(map_index, 1, &0x2000_0008u32.to_le_bytes())
+            .unwrap();
+        node.write_local(map_index, 0, &[1]).unwrap();
     }
 }
 
@@ -824,6 +836,8 @@ fn mapping_activation_rejects_missing_ineligible_and_wrong_direction_objects() {
 fn generated_od_reads_reject_short_buffers_without_partial_writes() {
     use canopen_core::od::{ObjectDictionary, OdError};
     let od = MappingReviewOd::new();
+    let node: Node<MappingReviewOd, 1, 1> =
+        Node::new(NodeConfig::from_od(&od, node_id()), od);
     for (index, sub, size) in [
         (0x2000, 0, 1),
         (0x1800, 0, 1),
@@ -835,37 +849,55 @@ fn generated_od_reads_reject_short_buffers_without_partial_writes() {
         for len in 0..size {
             let mut buf = [0xa5; 8];
             assert_eq!(
-                od.read(index, sub, &mut buf[..len]),
+                node.read_local(index, sub, &mut buf[..len]),
                 Err(OdError::ValueTooLong)
             );
             assert_eq!(buf, [0xa5; 8]);
         }
     }
-    assert_eq!(od.read(0x2003, 0, &mut []), Err(OdError::WriteOnly));
-    assert_eq!(od.read(0xffff, 0, &mut []), Err(OdError::NotFound));
+    assert_eq!(node.od().read(0x2003, 0, &mut []), Err(OdError::WriteOnly));
+    assert_eq!(node.od().read(0xffff, 0, &mut []), Err(OdError::NotFound));
 }
 
 #[test]
 fn valid_dynamic_mapping_changes_actual_pdo_wire_fields() {
-    use canopen_core::od::ObjectDictionary;
     let mut od = MappingReviewOd::new();
     od.input = 73;
-    od.write(0x1a00, 0, &[0]).unwrap();
-    od.write(0x1a00, 1, &0x2002_0008u32.to_le_bytes()).unwrap();
-    od.write(0x1a00, 0, &[1]).unwrap();
-    od.write(0x1600, 0, &[0]).unwrap();
-    od.write(0x1600, 1, &0x2003_0008u32.to_le_bytes()).unwrap();
-    od.write(0x1600, 0, &[1]).unwrap();
-    let mut config = NodeConfig::from_od(&od, node_id());
-    config.auto_start = true;
+    let config = NodeConfig::from_od(&od, node_id());
     let mut node: Node<MappingReviewOd, 1, 1> = Node::new(config, od);
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    // Boot into Pre-Operational so PDO comm/mapping are writable
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
+
+    // Disable TPDO1 & RPDO1, remap, re-enable
+    node.write_local(0x1800, 1, &0x8000_0181u32.to_le_bytes())
+        .unwrap();
+    node.write_local(0x1a00, 0, &[0]).unwrap();
+    node.write_local(0x1a00, 1, &0x2002_0008u32.to_le_bytes())
+        .unwrap();
+    node.write_local(0x1a00, 0, &[1]).unwrap();
+    node.write_local(0x1800, 1, &0x0000_0181u32.to_le_bytes())
+        .unwrap();
+
+    node.write_local(0x1400, 1, &0x8000_0201u32.to_le_bytes())
+        .unwrap();
+    node.write_local(0x1600, 0, &[0]).unwrap();
+    node.write_local(0x1600, 1, &0x2003_0008u32.to_le_bytes())
+        .unwrap();
+    node.write_local(0x1600, 0, &[1]).unwrap();
+    node.write_local(0x1400, 1, &0x0000_0201u32.to_le_bytes())
+        .unwrap();
+
+    // Transition to Operational
+    can.rx.push_back(NmtCommand::StartRemoteNode.to_frame(1));
+    node.process(&mut can, &clock, &mut ());
+    can.tx.clear();
+
     node.notify_changed(0x2002, 0);
     can.rx.push_back(CanFrame::new(0x201, &[42]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(node.od().output, 42);
     assert_eq!(node.od().value, 0);
     let frame = can.tx.iter().find(|f| f.raw_id() == 0x181).unwrap();
@@ -877,13 +909,13 @@ fn block_download_with_declared_zero_does_not_commit_nonempty_data() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0xc2, 1, 0x20, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0x81, 42, 0, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0xd9, 0, 0, 0, 0, 0, 0, 0]); // six unused bytes
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.tx.last().unwrap().data()[0], 0x80);
     assert!(node.od().blob.is_empty());
 }
@@ -1014,7 +1046,7 @@ fn malformed_sdo_command_sequences_do_not_panic() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let mut random = 0x1234_5678u32;
     for i in 0..32_768u64 {
         let mut data = [0u8; 8];
@@ -1032,7 +1064,7 @@ fn malformed_sdo_command_sequences_do_not_panic() {
         can.refuse = i % 7 == 0;
         clock.0.set(i * 1000);
         queue_sdo(&mut can, data);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         while node.next_event().is_some() {}
     }
@@ -1046,24 +1078,24 @@ fn async_tpdo_retries_latest_value_and_timer_respects_inhibit() {
     let mut node: Node<TxReviewOd, 1, 0> = Node::new(config, od);
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     node.od_mut().value = 1;
     clock.0.set(10_000);
     can.refuse = true;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     node.od_mut().value = 2;
     can.refuse = false;
     clock.0.set(10_001);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let pdo = can.tx.iter().find(|f| f.raw_id() == 0x181).unwrap();
     assert_eq!(pdo.data(), &[2]);
     can.tx.clear();
     clock.0.set(11_001);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(!can.tx.iter().any(|f| f.raw_id() == 0x181));
     clock.0.set(20_001);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(can.tx.iter().any(|f| f.raw_id() == 0x181));
 }
 
@@ -1072,17 +1104,17 @@ fn pending_sdo_blocks_new_writes_without_repeating_the_original_write() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = true;
     can.attempts = 0;
     queue_sdo(&mut can, [0x2f, 0, 0x20, 0, 42, 0, 0, 0]);
     queue_sdo(&mut can, [0x2f, 0, 0x20, 0, 99, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(node.od().command, 42);
     assert_eq!(can.attempts, 1, "refused response retried within same poll");
     assert!(node.next_event().is_some());
     can.refuse = false;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(node.od().command, 42);
     assert!(node.next_event().is_none(), "write replayed on retry");
 }
@@ -1093,10 +1125,10 @@ fn resets_and_client_abort_discard_pending_sdo_response() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.refuse = true;
         queue_sdo(&mut can, [0x40, 0, 0x20, 0, 0, 0, 0, 0]);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         match mode {
             0 => node.request_reset(canopen_core::node::ResetType::Application),
             1 => node.request_reset(canopen_core::node::ResetType::Communication),
@@ -1107,8 +1139,8 @@ fn resets_and_client_abort_discard_pending_sdo_response() {
         }
         can.tx.clear();
         can.refuse = false;
-        node.process(&mut can, &clock);
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
+        node.process(&mut can, &clock, &mut ());
         assert!(
             !can.tx.iter().any(|f| f.raw_id() == 0x581),
             "mode {mode} replayed response"
@@ -1121,17 +1153,17 @@ fn expired_response_is_not_replayed_after_transport_recovers() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = true;
     queue_sdo(&mut can, [0x40, 0, 0x20, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = false;
     clock.0.set(5_000_000);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(!can.tx.iter().any(|f| f.raw_id() == 0x581));
     queue_sdo(&mut can, [0x40, 0, 0x20, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(can.tx.iter().any(|f| f.raw_id() == 0x581));
 }
 
@@ -1140,55 +1172,46 @@ fn timeout_abort_survives_temporary_tx_refusal() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0x21, 1, 0x20, 0, 8, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = true;
     clock.0.set(5_000_000);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.refuse = false;
     clock.0.set(5_000_001);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let abort = can.tx.iter().find(|f| f.raw_id() == 0x581).unwrap();
     assert_eq!(abort.data(), &[0x80, 1, 0x20, 0, 0, 0, 4, 5]);
 }
 
 #[test]
 fn blocked_sdo_channel_does_not_block_another_channel_or_sync_rpdo() {
-    let od = ReviewOd::new();
-    let base = NodeConfig::from_od(&od, node_id());
+    let od = ReviewTwoSdoOd::new();
     let config = NodeConfig {
-        node_id: base.node_id,
-        identity: base.identity,
         heartbeat_interval_ms: 0,
         auto_start: true,
-        tpdo: base.tpdo,
-        rpdo: base.rpdo,
-        sdo_servers: [canopen_core::sdo::SdoServerConfig {
-            number: 2,
-            cob_rx: 0x641,
-            cob_tx: 0x5c1,
-        }],
+        ..NodeConfig::from_od(&od, node_id())
     };
-    let mut node: Node<ReviewOd, 0, 1, 1> = Node::new(config, od);
+    let mut node: Node<ReviewTwoSdoOd, 0, 1, 1> = Node::new(config, od);
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse_id = Some(0x5c1);
     can.rx
         .push_back(CanFrame::new(0x641, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0x40, 0, 0x20, 0, 0, 0, 0, 0]);
     can.rx.push_back(CanFrame::new(0x201, &[73]).unwrap());
     can.rx.push_back(CanFrame::new(0x80, &[]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(node.od().command, 73);
     assert!(can.tx.iter().any(|f| f.raw_id() == 0x581));
     assert!(!can.tx.iter().any(|f| f.raw_id() == 0x5c1));
     can.refuse_id = None;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let reply = can.tx.iter().find(|f| f.raw_id() == 0x5c1).unwrap();
     assert_eq!(
         reply.data()[4],
@@ -1199,11 +1222,11 @@ fn blocked_sdo_channel_does_not_block_another_channel_or_sync_rpdo() {
     can.refuse_id = Some(0x5c1);
     can.rx
         .push_back(CanFrame::new(0x641, &[0x40, 0, 0x20, 0, 0, 0, 0, 0]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     node.request_reset(canopen_core::node::ResetType::Communication);
     can.tx.clear();
     can.refuse_id = None;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(!can.tx.iter().any(|f| f.raw_id() == 0x5c1));
 }
 
@@ -1216,17 +1239,17 @@ fn block_upload_retries_refused_segment_without_skipping_data() {
         .unwrap();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     queue_sdo(&mut can, [0xa0, 1, 0x20, 0, 127, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.tx.clear();
     can.refuse = true;
     can.attempts = 0;
     queue_sdo(&mut can, [0xa3, 0, 0, 0, 0, 0, 0, 0]);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert_eq!(can.attempts, 1);
     can.refuse = false;
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let frames: Vec<_> = can.tx.iter().filter(|f| f.raw_id() == 0x581).collect();
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].data(), &[1, 1, 2, 3, 4, 5, 6, 7]);
@@ -1299,7 +1322,7 @@ fn download_roundtrips_empty_expedited_and_segmented_values() {
         let mut node = make_node();
         let mut can = RefusingCan::default();
         let clock = TestClock(Cell::new(0));
-        node.process(&mut can, &clock);
+        node.process(&mut can, &clock, &mut ());
         can.tx.clear();
         let mut client = SdoClient::<16>::new(node_id());
         let value = vec![0x55; length];
@@ -1307,7 +1330,7 @@ fn download_roundtrips_empty_expedited_and_segmented_values() {
         let mut complete = false;
         for _ in 0..8 {
             can.rx.push_back(request);
-            node.process(&mut can, &clock);
+            node.process(&mut can, &clock, &mut ());
             let response = can.tx.pop().expect("SDO response");
             match client.process_response(response.data().try_into().unwrap()) {
                 SdoClientResult::SendNext(next) => request = next,
@@ -1348,13 +1371,13 @@ fn communication_reset_invalidates_rpdo_freshness_with_autostart() {
     let mut node = make_node();
     let mut can = RefusingCan::default();
     let clock = TestClock(Cell::new(0));
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     can.rx.push_back(CanFrame::new(0x201, &[42]).unwrap());
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     let number = canopen_core::PdoNumber::of::<1>();
     assert!(!node.rpdo_deadline_expired(number));
     node.request_reset(canopen_core::node::ResetType::Communication);
-    node.process(&mut can, &clock);
+    node.process(&mut can, &clock, &mut ());
     assert!(node.rpdo_deadline_expired(number));
 }
 

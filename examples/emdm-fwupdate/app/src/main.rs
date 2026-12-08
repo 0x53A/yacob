@@ -110,10 +110,6 @@ async fn main(spawner: Spawner) {
 
     let node_id = NodeId::new(fw::NODE_ID).expect("node id in range");
     let mut od = AppOd::new();
-    od.vendor_id = fw::VENDOR_ID;
-    od.product_code = fw::PRODUCT_CODE_APP;
-    od.revision = meta.seq;
-    od.serial_number = fw::hal::serial_from_uid();
     od.device_name
         .push_str("EMDM CANopen demo app")
         .expect("device name fits");
@@ -122,6 +118,12 @@ async fn main(spawner: Spawner) {
         NodeConfig {
             heartbeat_interval_ms: 500,
             auto_start: true,
+            identity: canopen_core::lss::LssIdentity {
+                vendor_id: fw::VENDOR_ID,
+                product_code: fw::PRODUCT_CODE_APP,
+                revision: meta.seq,
+                serial: fw::hal::serial_from_uid(),
+            },
             ..NodeConfig::from_od(&od, node_id)
         },
         od,
@@ -191,7 +193,7 @@ async fn protocol_task() -> ! {
     let mut transport = ChannelTransport;
     let clock = EmbassyClock;
     loop {
-        NODE.with(|node| node.process(&mut transport, &clock));
+        NODE.with(|node| node.process(&mut transport, &clock, &mut ()));
         Timer::after(Duration::from_millis(1)).await;
     }
 }

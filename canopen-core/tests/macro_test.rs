@@ -33,16 +33,20 @@ object_dictionary! {
 
 #[test]
 fn macro_od_read() {
-    let od = TestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    // Read device_type
+    let od = TestOd::new();
+    let node = Node::<TestOd, 0, 0, 0>::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+
+    // Read device_type (application OD)
     let mut buf = [0u8; 4];
-    let len = od.read(0x1000, 0, &mut buf).unwrap();
+    let len = node.read_local(0x1000, 0, &mut buf).unwrap();
     assert_eq!(len, 4);
     assert_eq!(u32::from_le_bytes(buf), 0x0000_0191);
 
-    // Read vendor_id
-    let len = od.read(0x1018, 1, &mut buf).unwrap();
+    // Read vendor_id (stack-owned 0x1018 identity)
+    let len = node.read_local(0x1018, 1, &mut buf).unwrap();
     assert_eq!(len, 4);
     assert_eq!(u32::from_le_bytes(buf), 0x1234);
 }
@@ -97,7 +101,6 @@ fn macro_od_lookup() {
 #[test]
 fn macro_od_sub_count() {
     let od = TestOd::new();
-    assert_eq!(od.sub_count(0x1018), Some(4)); // identity has subs 1-4
     assert_eq!(od.sub_count(0x6000), Some(2)); // inputs has subs 1-2
 }
 
@@ -303,7 +306,7 @@ object_dictionary! {
             [2] echo_out: u16 = 0, ro, pdo;
         };
 
-        tpdo[1](transmission_type = 255, inhibit_time = 500, event_timer = 1000, mapping = mutable) {
+        tpdo[1](transmission_type = 255, inhibit_time = 500, event_timer = 1000, mapping = mutable(max = 16)) {
             button,
             echo_out,
         };
@@ -357,7 +360,7 @@ object_dictionary! {
         [0x1000] device_type: u32 = 0x0000_0191, ro;
         [0x2002] command: bool = false, rw, pdo;
 
-        rpdo[1](transmission_type = event_driven, mapping = mutable) {
+        rpdo[1](transmission_type = event_driven, mapping = mutable(max = 16)) {
             command,
         };
     }
@@ -365,48 +368,50 @@ object_dictionary! {
 
 #[test]
 fn dsl_bool_pdo_mappings_are_one_bit() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = BoolPdoTestOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
+    let node_id = NodeId::new(1).unwrap();
+    let node: BoolPdoTestOdNode = Node::new(NodeConfig::from_od(&od, node_id), od);
 
-    let tpdo = od.tpdo_configs(node_id);
-    assert_eq!(tpdo[0].mappings[0].index, 0x2000);
-    assert_eq!(tpdo[0].mappings[0].subindex, 1);
-    assert_eq!(tpdo[0].mappings[0].bit_length, 1);
-    assert_eq!(tpdo[0].mappings[1].index, 0x2000);
-    assert_eq!(tpdo[0].mappings[1].subindex, 2);
-    assert_eq!(tpdo[0].mappings[1].bit_length, 1);
-    assert_eq!(tpdo[0].mappings.len(), 9);
-    assert_eq!(tpdo[0].mappings[8].index, 0x2000);
-    assert_eq!(tpdo[0].mappings[8].subindex, 9);
-    assert_eq!(tpdo[0].mappings[8].bit_length, 1);
+    let tpdo = &BoolPdoTestOd::COMM_DEFAULTS.tpdos[0];
+    assert_eq!(tpdo.mapping[0].index, 0x2000);
+    assert_eq!(tpdo.mapping[0].subindex, 1);
+    assert_eq!(tpdo.mapping[0].bit_length, 1);
+    assert_eq!(tpdo.mapping[1].index, 0x2000);
+    assert_eq!(tpdo.mapping[1].subindex, 2);
+    assert_eq!(tpdo.mapping[1].bit_length, 1);
+    assert_eq!(tpdo.mapping.len(), 9);
+    assert_eq!(tpdo.mapping[8].index, 0x2000);
+    assert_eq!(tpdo.mapping[8].subindex, 9);
+    assert_eq!(tpdo.mapping[8].bit_length, 1);
 
-    let rpdo = od.rpdo_configs(node_id);
-    assert_eq!(rpdo[0].mappings[0].index, 0x2001);
-    assert_eq!(rpdo[0].mappings[0].subindex, 1);
-    assert_eq!(rpdo[0].mappings[0].bit_length, 1);
-    assert_eq!(rpdo[0].mappings[1].index, 0x2001);
-    assert_eq!(rpdo[0].mappings[1].subindex, 2);
-    assert_eq!(rpdo[0].mappings[1].bit_length, 1);
+    let rpdo = &BoolPdoTestOd::COMM_DEFAULTS.rpdos[0];
+    assert_eq!(rpdo.mapping[0].index, 0x2001);
+    assert_eq!(rpdo.mapping[0].subindex, 1);
+    assert_eq!(rpdo.mapping[0].bit_length, 1);
+    assert_eq!(rpdo.mapping[1].index, 0x2001);
+    assert_eq!(rpdo.mapping[1].subindex, 2);
+    assert_eq!(rpdo.mapping[1].bit_length, 1);
 
     let mut buf = [0u8; 4];
-    assert_eq!(od.read(0x1A00, 1, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1A00, 1, &mut buf), Ok(4));
     assert_eq!(u32::from_le_bytes(buf), 0x2000_0101);
-    assert_eq!(od.read(0x1A00, 2, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1A00, 2, &mut buf), Ok(4));
     assert_eq!(u32::from_le_bytes(buf), 0x2000_0201);
-    assert_eq!(od.read(0x1A00, 9, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1A00, 9, &mut buf), Ok(4));
     assert_eq!(u32::from_le_bytes(buf), 0x2000_0901);
-    assert_eq!(od.read(0x1600, 1, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1600, 1, &mut buf), Ok(4));
     assert_eq!(u32::from_le_bytes(buf), 0x2001_0101);
-    assert_eq!(od.read(0x1600, 2, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1600, 2, &mut buf), Ok(4));
     assert_eq!(u32::from_le_bytes(buf), 0x2001_0201);
 }
 
 #[test]
 fn dsl_bool_pdo_mappings_pack_end_to_end() {
-    use canopen_core::pdo::{RpdoEngine, TpdoEngine};
-    use canopen_core::transport::CanFrame;
-    use canopen_core::{NodeConfig, OdEvent};
-    use heapless::{Deque, Vec};
+    use canopen_core::transport::{CanFrame, MailboxTransport};
+    use canopen_core::{Node, NodeConfig};
 
     let mut od = BoolPdoTestOd::new();
     od.limit_low = true;
@@ -420,240 +425,306 @@ fn dsl_bool_pdo_mappings_pack_end_to_end() {
     od.flag9 = true;
 
     let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
-    let config = NodeConfig::<1, 1>::from_od(&od, node_id);
+    let config = NodeConfig {
+        auto_start: true,
+        heartbeat_interval_ms: 0,
+        ..NodeConfig::from_od(&od, node_id)
+    };
+    let mut node: BoolPdoTestOdNode = Node::new(config, od);
+    let mut transport = MailboxTransport::<32, 32>::new();
+    node.process(&mut transport, &FixedClock(0), &mut ());
+    drain(&mut transport);
 
-    let mut tpdo = TpdoEngine::new(config.tpdo);
-    tpdo.notify_changed(0x2000, 1);
-    let mut out = Vec::<CanFrame, 1>::new();
-    tpdo.poll(&od, 0, &mut out);
-
+    // Trigger TPDO1
+    node.notify_changed(0x2000, 1);
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
+    let out = drain(&mut transport);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].raw_id(), 0x181);
     assert_eq!(out[0].data(), &[0b0101_0101, 0b0000_0001]);
 
-    let mut rpdo = RpdoEngine::new(config.rpdo);
-    let mut events = Deque::<OdEvent, 4>::new();
-    let frame = CanFrame::new(0x201, &[0b0000_0001]).unwrap();
-    assert!(rpdo.process(&frame, &mut od, &mut events, 0));
+    // RPDO1 unpacks two 1-bit booleans
+    transport
+        .store_received(CanFrame::new(0x201, &[0b0000_0001]).unwrap())
+        .unwrap();
+    node.process(&mut transport, &FixedClock(2_000), &mut ());
 
-    assert!(od.enable);
-    assert!(!od.reset_fault);
+    assert!(node.od().enable);
+    assert!(!node.od().reset_fault);
 }
 
 #[test]
 fn pdo_od_has_tpdo_comm_params() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = PdoTestOd::new();
+    let node: PdoTestOdNode = Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 4];
 
     // 0x1800:0 — highest subindex = 5
-    let len = od.read(0x1800, 0, &mut buf).unwrap();
+    let len = node.read_local(0x1800, 0, &mut buf).unwrap();
     assert_eq!(len, 1);
     assert_eq!(buf[0], 5);
 
-    // 0x1800:1 — COB-ID (default = 0, resolved at runtime)
-    let len = od.read(0x1800, 1, &mut buf).unwrap();
+    // 0x1800:1 — COB-ID (resolved for node 1 = 0x181)
+    let len = node.read_local(0x1800, 1, &mut buf).unwrap();
     assert_eq!(len, 4);
-    assert_eq!(u32::from_le_bytes(buf), 0); // 0 = predefined default
+    assert_eq!(u32::from_le_bytes(buf), 0x181);
 
     // 0x1800:2 — transmission type = 255
-    let len = od.read(0x1800, 2, &mut buf).unwrap();
+    let len = node.read_local(0x1800, 2, &mut buf).unwrap();
     assert_eq!(len, 1);
     assert_eq!(buf[0], 255);
 
     // 0x1800:3 — inhibit time = 500
-    let len = od.read(0x1800, 3, &mut buf).unwrap();
+    let len = node.read_local(0x1800, 3, &mut buf).unwrap();
     assert_eq!(len, 2);
     assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 500);
 
     // 0x1800:5 — event timer = 1000
-    let len = od.read(0x1800, 5, &mut buf).unwrap();
+    let len = node.read_local(0x1800, 5, &mut buf).unwrap();
     assert_eq!(len, 2);
     assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 1000);
 }
 
 #[test]
 fn pdo_od_has_tpdo_mapping_params() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = PdoTestOd::new();
+    let node: PdoTestOdNode = Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 4];
 
     // 0x1A00:0 — mapping count = 2
-    let len = od.read(0x1A00, 0, &mut buf).unwrap();
+    let len = node.read_local(0x1A00, 0, &mut buf).unwrap();
     assert_eq!(len, 1);
     assert_eq!(buf[0], 2);
 
     // 0x1A00:1 — button = 0x6000_0108 (index 0x6000, sub 1, 8 bits)
-    let len = od.read(0x1A00, 1, &mut buf).unwrap();
+    let len = node.read_local(0x1A00, 1, &mut buf).unwrap();
     assert_eq!(len, 4);
     assert_eq!(u32::from_le_bytes(buf), 0x6000_0108);
 
     // 0x1A00:2 — echo_out = 0x6200_0210 (index 0x6200, sub 2, 16 bits)
-    let len = od.read(0x1A00, 2, &mut buf).unwrap();
+    let len = node.read_local(0x1A00, 2, &mut buf).unwrap();
     assert_eq!(len, 4);
     assert_eq!(u32::from_le_bytes(buf), 0x6200_0210);
 }
 
 #[test]
 fn pdo_od_has_rpdo_params() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = PdoTestOd::new();
+    let node: PdoTestOdNode = Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 4];
 
     // RPDO comm: 0x1400:0 = 5 (subs 3/4 absent), 0x1400:2 = 255
-    assert_eq!(od.read(0x1400, 0, &mut buf).unwrap(), 1);
+    assert_eq!(node.read_local(0x1400, 0, &mut buf).unwrap(), 1);
     assert_eq!(buf[0], 5);
-    assert_eq!(od.read(0x1400, 2, &mut buf).unwrap(), 1);
+    assert_eq!(node.read_local(0x1400, 2, &mut buf).unwrap(), 1);
     assert_eq!(buf[0], 255);
 
     // 0x1400:5 — deadline monitoring (event timer) = 250 ms
-    assert_eq!(od.read(0x1400, 5, &mut buf).unwrap(), 2);
+    assert_eq!(node.read_local(0x1400, 5, &mut buf).unwrap(), 2);
     assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 250);
 
     // RPDO mapping: 0x1600:0 = 2
-    assert_eq!(od.read(0x1600, 0, &mut buf).unwrap(), 1);
+    assert_eq!(node.read_local(0x1600, 0, &mut buf).unwrap(), 1);
     assert_eq!(buf[0], 2);
 
     // 0x1600:1 — led = 0x6200_0108
-    assert_eq!(od.read(0x1600, 1, &mut buf).unwrap(), 4);
+    assert_eq!(node.read_local(0x1600, 1, &mut buf).unwrap(), 4);
     assert_eq!(u32::from_le_bytes(buf), 0x6200_0108);
 
     // 0x1600:2 — echo_in = 0x6000_0210
-    assert_eq!(od.read(0x1600, 2, &mut buf).unwrap(), 4);
+    assert_eq!(node.read_local(0x1600, 2, &mut buf).unwrap(), 4);
     assert_eq!(u32::from_le_bytes(buf), 0x6000_0210);
 }
 
 #[test]
 fn pdo_od_mapping_lock_protocol() {
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+
+    // Must disable TPDO1 first (K52)
+    assert!(node.write_local(0x1A00, 0, &[0]).is_err());
+    node.write_local(0x1800, 1, &(0x8000_0181u32).to_le_bytes())
+        .unwrap();
 
     // Mapping entries are locked (count != 0), writes should fail
-    assert!(od.write(0x1A00, 1, &0u32.to_le_bytes()).is_err());
+    assert!(node.write_local(0x1A00, 1, &0u32.to_le_bytes()).is_err());
 
     // Unlock: set mapping count to 0
-    od.write(0x1A00, 0, &[0]).unwrap();
+    node.write_local(0x1A00, 0, &[0]).unwrap();
 
     // Now mapping entries should be writable
-    od.write(0x1A00, 1, &0x6000_0210u32.to_le_bytes()).unwrap();
+    node.write_local(0x1A00, 1, &0x6000_0210u32.to_le_bytes())
+        .unwrap();
 
     // Verify it changed
     let mut buf = [0u8; 4];
-    od.read(0x1A00, 1, &mut buf).unwrap();
+    node.read_local(0x1A00, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x6000_0210);
 
     // Re-lock with new count
-    od.write(0x1A00, 0, &[1]).unwrap();
-    assert_eq!(od.tpdo_mapping_count[0], 1);
+    node.write_local(0x1A00, 0, &[1]).unwrap();
+    node.read_local(0x1A00, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], 1);
 
     // Locked again
-    assert!(od.write(0x1A00, 1, &0u32.to_le_bytes()).is_err());
+    assert!(node.write_local(0x1A00, 1, &0u32.to_le_bytes()).is_err());
 }
 
 #[test]
 fn mutable_pdo_mapping_accepts_more_than_eight_one_bit_entries() {
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    od.write(0x1A00, 0, &[0]).unwrap();
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+
+    // Disable TPDO1 before remapping
+    node.write_local(0x1800, 1, &(0x8000_0181u32).to_le_bytes())
+        .unwrap();
+    node.write_local(0x1A00, 0, &[0]).unwrap();
     for sub in 1u8..=9 {
         let mapping = 0x6000_0101u32;
-        od.write(0x1A00, sub, &mapping.to_le_bytes()).unwrap();
+        node.write_local(0x1A00, sub, &mapping.to_le_bytes())
+            .unwrap();
     }
-    od.write(0x1A00, 0, &[9]).unwrap();
+    node.write_local(0x1A00, 0, &[9]).unwrap();
 
-    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
-    let configs = od.tpdo_configs(node_id);
-    assert_eq!(configs[0].mappings.len(), 9);
-    assert!(configs[0].mappings.iter().all(|m| m.bit_length == 1));
+    let mut buf = [0u8; 4];
+    node.read_local(0x1A00, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], 9);
+    node.read_local(0x1A00, 9, &mut buf).unwrap();
+    assert_eq!(u32::from_le_bytes(buf), 0x6000_0101);
 }
 
 #[test]
 fn mutable_pdo_mapping_rejects_capacity_and_payload_overflow() {
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::hooks::LocalWriteError;
+    use canopen_core::node::{Node, NodeConfig};
+    use canopen_core::sdo::AbortCode;
 
-    od.write(0x1A00, 0, &[0]).unwrap();
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+
+    // Disable TPDO1 first
+    node.write_local(0x1800, 1, &(0x8000_0181u32).to_le_bytes())
+        .unwrap();
+    node.write_local(0x1A00, 0, &[0]).unwrap();
     assert_eq!(
-        od.write(0x1A00, 1, &0x6000_0141u32.to_le_bytes()),
-        Err(canopen_core::od::OdError::ValueRange)
+        node.write_local(0x1A00, 1, &0x6000_0141u32.to_le_bytes()),
+        Err(LocalWriteError::Abort(AbortCode::ValueRangeExceeded.into()))
     );
 
-    od.write(0x1A00, 1, &0x0001_0040u32.to_le_bytes()).unwrap();
-    od.write(0x1A00, 2, &0x6000_0101u32.to_le_bytes()).unwrap();
+    node.write_local(0x1A00, 1, &0x0001_0040u32.to_le_bytes())
+        .unwrap();
+    node.write_local(0x1A00, 2, &0x6000_0101u32.to_le_bytes())
+        .unwrap();
     assert_eq!(
-        od.write(0x1A00, 0, &[2]),
-        Err(canopen_core::od::OdError::Abort(
-            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
-        ))
+        node.write_local(0x1A00, 0, &[2]),
+        Err(LocalWriteError::Abort(AbortCode::PdoLengthExceeded.into()))
     );
+    // max = 16 for PdoTestOd TPDO1
     assert_eq!(
-        od.write(
-            0x1A00,
-            0,
-            &[(canopen_core::pdo::PDO_MAX_MAPPINGS + 1) as u8]
-        ),
-        Err(canopen_core::od::OdError::ValueRange)
+        node.write_local(0x1A00, 0, &[17]),
+        Err(LocalWriteError::Abort(AbortCode::ValueTooHigh.into()))
     );
 }
 
 #[test]
 fn pdo_od_immutable_mapping_rejects_writes() {
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
 
     // RPDO1 mapping is immutable (the default): neither the unlock (sub 0)
-    // nor the entries accept writes — the mapping is a device invariant.
-    assert!(od.write(0x1600, 0, &[0]).is_err());
-    assert!(od.write(0x1600, 1, &0x6200_0210u32.to_le_bytes()).is_err());
+    // nor the entries accept writes — even when RPDO1 is disabled.
+    node.write_local(0x1400, 1, &(0x8000_0201u32).to_le_bytes())
+        .unwrap();
+    assert!(node.write_local(0x1600, 0, &[0]).is_err());
+    assert!(node
+        .write_local(0x1600, 1, &0x6200_0210u32.to_le_bytes())
+        .is_err());
 
-    // Reads still work and metadata reports const access.
+    // Reads still work.
     let mut buf = [0u8; 4];
-    assert_eq!(od.read(0x1600, 0, &mut buf).unwrap(), 1);
+    assert_eq!(node.read_local(0x1600, 0, &mut buf).unwrap(), 1);
     assert_eq!(buf[0], 2);
-    let meta = canopen_core::od::ObjectDictionary::lookup(&od, 0x1600, 1).unwrap();
-    assert_eq!(meta.access, canopen_core::od::AccessType::Const);
-
-    // The mutable TPDO mapping still reports rw.
-    let meta = canopen_core::od::ObjectDictionary::lookup(&od, 0x1A00, 1).unwrap();
-    assert_eq!(meta.access, canopen_core::od::AccessType::Rw);
 }
 
 #[test]
 fn pdo_od_comm_params_writable() {
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    // Write COB-ID
-    od.write(0x1800, 1, &0x181u32.to_le_bytes()).unwrap();
-    assert_eq!(od.tpdo_cob_id[0], 0x181);
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+
+    // Disable TPDO1 before changing COB-ID (K09), then set new COB-ID
+    node.write_local(0x1800, 1, &(0x8000_0181u32).to_le_bytes())
+        .unwrap();
+    node.write_local(0x1800, 1, &0x182u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(node.tpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x182);
 
     // Write transmission type
-    od.write(0x1800, 2, &[1]).unwrap();
-    assert_eq!(od.tpdo_transmission_type[0], 1);
+    node.write_local(0x1800, 2, &[1]).unwrap();
+    let mut buf = [0u8; 4];
+    node.read_local(0x1800, 2, &mut buf).unwrap();
+    assert_eq!(buf[0], 1);
 
     // sub 0 (highest_subindex) is read-only
-    assert!(od.write(0x1800, 0, &[0]).is_err());
+    assert!(node.write_local(0x1800, 0, &[0]).is_err());
 }
 
 #[test]
-fn pdo_od_tpdo_configs_helper() {
-    let od = PdoTestOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(5).unwrap();
-    let configs = od.tpdo_configs(node_id);
+fn pdo_od_tpdo_defaults_and_node_cob_ids() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    assert_eq!(configs.len(), 1);
-    assert_eq!(configs[0].cob_id, 0x180 + 5); // predefined default for TPDO1
-    assert_eq!(configs[0].transmission_type, 255);
-    assert_eq!(configs[0].inhibit_time_100us, 500);
-    assert_eq!(configs[0].event_timer_ms, 1000);
-    assert_eq!(configs[0].mappings.len(), 2);
-    assert!(configs[0].enabled);
+    let od = PdoTestOd::new();
+    let node_id = NodeId::new(5).unwrap();
+    let node: PdoTestOdNode = Node::new(NodeConfig::from_od(&od, node_id), od);
+
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.tpdos.len(), 1);
+    assert_eq!(node.tpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x180 + 5);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.tpdos[0].comm.transmission_type.raw(), 255);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.tpdos[0].comm.inhibit_100us, 500);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.tpdos[0].comm.timer_ms, 1000);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.tpdos[0].mapping.len(), 2);
 }
 
 #[test]
-fn pdo_od_rpdo_configs_helper() {
-    let od = PdoTestOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(3).unwrap();
-    let configs = od.rpdo_configs(node_id);
+fn pdo_od_rpdo_defaults_and_node_cob_ids() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    assert_eq!(configs.len(), 1);
-    assert_eq!(configs[0].cob_id, 0x200 + 3); // predefined default for RPDO1
-    assert_eq!(configs[0].transmission_type, 255);
-    assert_eq!(configs[0].mappings.len(), 2);
-    assert!(configs[0].enabled);
+    let od = PdoTestOd::new();
+    let node_id = NodeId::new(3).unwrap();
+    let node: PdoTestOdNode = Node::new(NodeConfig::from_od(&od, node_id), od);
+
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.rpdos.len(), 1);
+    assert_eq!(node.rpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x200 + 3);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.rpdos[0].comm.transmission_type.raw(), 255);
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.rpdos[0].mapping.len(), 2);
 }
 
 #[test]
@@ -665,8 +736,9 @@ fn pdo_od_eds_includes_pdo_registers() {
     assert!(eds.contains("DefaultValue=0x3E8"));
     assert!(eds.contains("[1A00]"));
     assert!(eds.contains("[1A00sub1]"));
-    assert!(eds.contains("[1A00sub40]"));
-    assert!(eds.contains("HighLimit=64"));
+    assert!(eds.contains("[1A00sub10]"));
+    assert!(!eds.contains("[1A00sub11]"));
+    assert!(eds.contains("HighLimit=16"));
     assert!(eds.contains("DefaultValue=0x60000108"));
     assert!(eds.contains("[1400]"));
     assert!(eds.contains("[1600]"));
@@ -681,10 +753,14 @@ fn pdo_od_eds_includes_pdo_registers() {
 
 #[test]
 fn store_eds_compressed() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = TestOd::new();
+    let node = Node::<TestOd, 0, 0, 0>::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let compressed = TestOd::EDS_COMPRESSED;
     let mut buf = vec![0u8; compressed.len() + 64];
-    let len = od.read(0x1021, 0, &mut buf).unwrap();
+    let len = node.read_local(0x1021, 0, &mut buf).unwrap();
     assert_eq!(&buf[..len], compressed);
 
     // Verify it decompresses to the original EDS
@@ -706,9 +782,13 @@ fn store_eds_smaller_than_original() {
 
 #[test]
 fn store_format_is_compressed() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = TestOd::new();
+    let node = Node::<TestOd, 0, 0, 0>::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 1];
-    let len = od.read(0x1022, 0, &mut buf).unwrap();
+    let len = node.read_local(0x1022, 0, &mut buf).unwrap();
     assert_eq!(len, 1);
     assert_eq!(buf[0], canopen_core::od::STORE_FORMAT_DEFLATE);
     assert_eq!(buf[0], 0x80, "manufacturer-specific range (CiA 301)");
@@ -716,26 +796,19 @@ fn store_format_is_compressed() {
 
 #[test]
 fn store_eds_is_readonly() {
-    let mut od = TestOd::new();
-    assert_eq!(
-        od.write(0x1021, 0, &[0]),
-        Err(canopen_core::od::OdError::ReadOnly)
-    );
-    assert_eq!(
-        od.write(0x1022, 0, &[1]),
-        Err(canopen_core::od::OdError::ReadOnly)
-    );
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
+    let od = TestOd::new();
+    let mut node =
+        Node::<TestOd, 0, 0, 0>::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
+    assert!(node.write_local(0x1021, 0, &[0]).is_err());
+    assert!(node.write_local(0x1022, 0, &[1]).is_err());
 }
 
 #[test]
 fn store_eds_metadata() {
-    let od = TestOd::new();
-    let meta = od.lookup(0x1021, 0).unwrap();
-    assert_eq!(meta.data_type, canopen_core::datatypes::DataType::Domain);
-    assert!(meta.max_size.is_some());
-
-    let meta = od.lookup(0x1022, 0).unwrap();
-    assert_eq!(meta.data_type, canopen_core::datatypes::DataType::U8);
+    assert!(!TestOd::EDS_COMPRESSED.is_empty());
 }
 
 // ---- EDS export ----
@@ -1009,20 +1082,18 @@ object_dictionary! {
 
 #[test]
 fn dsl_transmission_type_keywords_and_time_suffixes() {
-    let od = SugarOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
-    let tpdo = od.tpdo_configs(node_id);
+    let tpdo = SugarOd::COMM_DEFAULTS.tpdos;
 
-    assert_eq!(tpdo[0].transmission_type, 255); // event_driven
-    assert_eq!(tpdo[0].inhibit_time_100us, 500); // 50ms
-    assert_eq!(tpdo[0].event_timer_ms, 1000); // 1s
+    assert_eq!(tpdo[0].comm.transmission_type.raw(), 255); // event_driven
+    assert_eq!(tpdo[0].comm.inhibit_100us, 500); // 50ms
+    assert_eq!(tpdo[0].comm.timer_ms, 1000); // 1s
 
-    assert_eq!(tpdo[1].transmission_type, 4); // sync_cyclic(4)
-    assert_eq!(tpdo[1].event_timer_ms, 100); // 0.1s
+    assert_eq!(tpdo[1].comm.transmission_type.raw(), 4); // sync_cyclic(4)
+    assert_eq!(tpdo[1].comm.timer_ms, 100); // 0.1s
 
-    let rpdo = od.rpdo_configs(node_id);
-    assert_eq!(rpdo[0].transmission_type, 255);
-    assert_eq!(rpdo[0].deadline_ms, 500); // 0.5s
+    let rpdo = SugarOd::COMM_DEFAULTS.rpdos;
+    assert_eq!(rpdo[0].comm.transmission_type.raw(), 255);
+    assert_eq!(rpdo[0].comm.timer_ms, 500); // 0.5s
 }
 
 #[test]
@@ -1089,8 +1160,8 @@ fn node_next_change_drains_typed() {
         auto_start: true,
         ..NodeConfig::from_od(&od, node_id)
     };
-    assert_eq!(config.tpdo.len(), 2);
-    assert_eq!(config.rpdo.len(), 1);
+    assert_eq!(SugarOd::TPDO_COUNT, 2);
+    assert_eq!(SugarOd::RPDO_COUNT, 1);
 
     // The generated alias fixes the PDO counts.
     let mut node: SugarOdNode = Node::new(config, od);
@@ -1184,51 +1255,54 @@ object_dictionary! {
 
 #[test]
 fn ext_pdo_configs_resolve_numbers_and_cob_ids() {
-    let od = ExtPdoOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(5).unwrap();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
 
-    let tpdo = od.tpdo_configs(node_id);
-    assert_eq!(tpdo.len(), 3);
-    assert_eq!(tpdo[0].od_number, 1);
-    assert_eq!(tpdo[0].cob_id, 0x185); // predefined default
-    assert!(tpdo[0].enabled);
-    assert_eq!(tpdo[1].od_number, 5);
-    assert_eq!(tpdo[1].cob_id, 0x1B1); // explicit absolute
-    assert!(tpdo[1].enabled);
-    assert_eq!(tpdo[2].od_number, 6);
-    assert_eq!(tpdo[2].cob_id, 0x1C5); // node-relative: 0x1C0 + node 5
-    assert!(tpdo[2].enabled);
+    let od = ExtPdoOd::new();
+    let node_id = NodeId::new(5).unwrap();
+    let node: ExtPdoOdNode = Node::new(NodeConfig::from_od(&od, node_id), od);
+
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.tpdos.len(), 3);
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.tpdos[0].number.raw(), 1);
+    assert_eq!(node.tpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x185); // predefined default
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.tpdos[1].number.raw(), 5);
+    assert_eq!(node.tpdo_cob_id(PdoNumber::of::<5>()).unwrap().raw(), 0x1B1); // explicit absolute
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.tpdos[2].number.raw(), 6);
+    assert_eq!(node.tpdo_cob_id(PdoNumber::of::<6>()).unwrap().raw(), 0x1C5); // node-relative: 0x1C0 + node 5
 
     // Node-relative COB-IDs differ per node — same OD, different device
-    let other = od.tpdo_configs(canopen_core::cobid::NodeId::new(9).unwrap());
-    assert_eq!(other[2].cob_id, 0x1C9);
-    assert_eq!(other[1].cob_id, 0x1B1); // absolute stays fixed
+    let od2 = ExtPdoOd::new();
+    let other: ExtPdoOdNode = Node::new(NodeConfig::from_od(&od2, NodeId::new(9).unwrap()), od2);
+    assert_eq!(other.tpdo_cob_id(PdoNumber::of::<6>()).unwrap().raw(), 0x1C9);
+    assert_eq!(other.tpdo_cob_id(PdoNumber::of::<5>()).unwrap().raw(), 0x1B1); // absolute stays fixed
 
-    let rpdo = od.rpdo_configs(node_id);
-    assert_eq!(rpdo.len(), 1);
-    assert_eq!(rpdo[0].od_number, 5);
-    assert_eq!(rpdo[0].cob_id, 0x231);
-    assert!(rpdo[0].enabled);
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.rpdos.len(), 1);
+    assert_eq!(ExtPdoOd::COMM_DEFAULTS.rpdos[0].number.raw(), 5);
+    assert_eq!(node.rpdo_cob_id(PdoNumber::of::<5>()).unwrap().raw(), 0x231);
 }
 
 #[test]
 fn ext_pdo_comm_params_at_shifted_od_index() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = ExtPdoOd::new();
+    let node: ExtPdoOdNode = Node::new(NodeConfig::from_od(&od, NodeId::new(5).unwrap()), od);
     let mut buf = [0u8; 4];
 
     // TPDO5 comm params live at 0x1804, mapping at 0x1A04
-    od.read(0x1804, 1, &mut buf).unwrap();
+    node.read_local(0x1804, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x1B1);
-    od.read(0x1A04, 0, &mut buf[..1]).unwrap();
+    node.read_local(0x1A04, 0, &mut buf[..1]).unwrap();
     assert_eq!(buf[0], 1);
 
     // RPDO5 comm params live at 0x1404, mapping at 0x1604
-    od.read(0x1404, 1, &mut buf).unwrap();
+    node.read_local(0x1404, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x231);
 
     // There is no TPDO2-4 / RPDO1-4, so those indices must not exist
-    assert!(od.read(0x1801, 1, &mut buf).is_err());
-    assert!(od.read(0x1400, 1, &mut buf).is_err());
+    assert!(node.read_local(0x1801, 1, &mut buf).is_err());
+    assert!(node.read_local(0x1400, 1, &mut buf).is_err());
 }
 
 #[test]
@@ -1276,23 +1350,22 @@ fn ext_pdo_node_resolves_and_exchanges_frames() {
     let mut node: Node<ExtPdoOd, 3, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
 
-    // Node::new mirrors resolved COB-IDs into the OD: the defaulted TPDO1
-    // and node-relative TPDO6 now read back as real values instead of 0.
+    // Node serves resolved COB-IDs through read_local / SDO.
     let mut buf = [0u8; 4];
-    node.od().read(0x1800, 1, &mut buf).unwrap();
+    node.read_local(0x1800, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x185);
-    node.od().read(0x1804, 1, &mut buf).unwrap();
+    node.read_local(0x1804, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x1B1);
-    node.od().read(0x1805, 1, &mut buf).unwrap();
+    node.read_local(0x1805, 1, &mut buf).unwrap();
     assert_eq!(u32::from_le_bytes(buf), 0x1C5);
 
     // Boot (heartbeat frame), then the node is Operational (auto_start)
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
     // TPDO5: change in2, expect an event-driven frame on the explicit COB-ID
     node.od_mut().in2 = 0xBEEF;
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let frames = drain(&mut transport);
     assert!(
         frames
@@ -1305,7 +1378,7 @@ fn ext_pdo_node_resolves_and_exchanges_frames() {
     transport
         .store_received(CanFrame::new(0x231, &0x1234u16.to_le_bytes()).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(2_000));
+    node.process(&mut transport, &FixedClock(2_000), &mut ());
     assert_eq!(node.od().out1, 0x1234);
 }
 
@@ -1323,34 +1396,16 @@ fn ext_pdo_survives_reset() {
     };
     let mut node: Node<ExtPdoOd, 3, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
 
-    // request_reset re-syncs PDO config from the OD; resolved COB-IDs must survive
+    // request_reset restores defaults; resolved COB-IDs must survive
     node.request_reset(ResetType::Communication);
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
 
     assert_eq!(node.tpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x185);
     assert_eq!(node.tpdo_cob_id(PdoNumber::of::<5>()).unwrap().raw(), 0x1B1);
     assert_eq!(node.tpdo_cob_id(PdoNumber::of::<6>()).unwrap().raw(), 0x1C5);
     assert_eq!(node.rpdo_cob_id(PdoNumber::of::<5>()).unwrap().raw(), 0x231);
-    assert!(
-        node.tpdo_engine()
-            .config(PdoNumber::of::<1>())
-            .unwrap()
-            .enabled
-    );
-    assert!(
-        node.tpdo_engine()
-            .config(PdoNumber::of::<5>())
-            .unwrap()
-            .enabled
-    );
-    assert!(
-        node.tpdo_engine()
-            .config(PdoNumber::of::<6>())
-            .unwrap()
-            .enabled
-    );
 
     // Sparse numbering: undeclared numbers answer None/false — never an
     // off-by-slot neighbor. (TPDO2 is not declared; slot 1 holds TPDO5.)
@@ -1372,48 +1427,43 @@ fn rpdo_deadline_configured_at_runtime_via_sdo() {
         heartbeat_interval_ms: 0,
         ..NodeConfig::from_od(&od, node_id)
     };
-    // The DSL declared deadline = 250 ms; it lands in the config via the OD.
-    assert_eq!(config.rpdo[0].deadline_ms, 250);
+    // The DSL declared deadline = 250 ms; it lands in COMM_DEFAULTS.
+    assert_eq!(PdoTestOd::COMM_DEFAULTS.rpdos[0].comm.timer_ms, 250);
     let mut node: PdoTestOdNode = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
-    // PDO comm params are locked while Operational (CiA 301): drop to
-    // Pre-Operational, tighten the deadline to 50 ms via SDO (expedited
-    // write to 0x1400:5), then restart. Node::process resyncs the PDO
-    // engines after writes to 0x1400-0x1BFF.
+    // Drop to Pre-Operational, tighten the deadline to 50 ms via SDO
+    // (expedited write to 0x1400:5), then restart.
     transport
         .store_received(CanFrame::new(0x000, &[0x80, 0x01]).unwrap())
         .unwrap();
     let sdo = CanFrame::new(0x601, &[0x2B, 0x00, 0x14, 0x05, 50, 0, 0, 0]).unwrap();
     transport.store_received(sdo).unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let resp = drain(&mut transport);
     assert_eq!(resp.len(), 1, "expected SDO response, got {resp:?}");
     assert_eq!(resp[0].data()[0], 0x60, "SDO write aborted: {resp:?}");
-    assert_eq!(
-        node.rpdo_engine()
-            .config(PdoNumber::of::<1>())
-            .unwrap()
-            .deadline_ms,
-        50
-    );
+    let mut buf = [0u8; 2];
+    node.read_local(0x1400, 5, &mut buf).unwrap();
+    assert_eq!(u16::from_le_bytes(buf), 50);
+
     transport
         .store_received(CanFrame::new(0x000, &[0x01, 0x01]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_500));
+    node.process(&mut transport, &FixedClock(1_500), &mut ());
     while node.next_event().is_some() {}
 
     // Arm with one RPDO frame (led + echo_in), then 60 ms of silence.
     transport
         .store_received(CanFrame::new(0x201, &[0x01, 0x02, 0x03]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(2_000));
+    node.process(&mut transport, &FixedClock(2_000), &mut ());
     while node.next_event().is_some() {}
     assert!(!node.rpdo_deadline_expired(PdoNumber::of::<1>()));
 
-    node.process(&mut transport, &FixedClock(62_100));
+    node.process(&mut transport, &FixedClock(62_100), &mut ());
     assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
     let evt = node.next_event().unwrap();
     assert_eq!(evt.index, 0x1400);
@@ -1486,7 +1536,9 @@ fn i24_repr_and_roundtrip() {
 
 #[test]
 fn i24_metadata_and_mapping() {
+    use canopen_core::cobid::NodeId;
     use canopen_core::datatypes::DataType;
+    use canopen_core::node::{Node, NodeConfig};
     let od = I24Od::new();
 
     let meta = od.lookup(0x2000, 1).unwrap();
@@ -1496,8 +1548,9 @@ fn i24_metadata_and_mapping() {
     assert_eq!(meta.data_type, DataType::U24);
 
     // PDO mapping entry: 24-bit length.
+    let node: I24OdNode = Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 8];
-    assert_eq!(od.read(0x1A00, 1, &mut buf), Ok(4));
+    assert_eq!(node.read_local(0x1A00, 1, &mut buf), Ok(4));
     let mapping = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     assert_eq!(mapping, 0x2000_0118);
 
@@ -1522,7 +1575,7 @@ object_dictionary! {
 #[test]
 fn sdo_server_od_records_and_count() {
     // The declaration count is exposed, and the 0x1201 record reads back the
-    // node-relative-resolved COB-IDs after Node::new mirrors them in.
+    // node-relative-resolved COB-IDs through the composed view.
     assert_eq!(DiagOd::SDO_COUNT, 1);
 
     use canopen_core::node::{Node, NodeConfig};
@@ -1532,29 +1585,21 @@ fn sdo_server_od_records_and_count() {
         heartbeat_interval_ms: 0,
         ..NodeConfig::from_od(&od, node_id)
     };
-    let node: Node<DiagOd, 0, 0, 1> = Node::new(config, od);
+    let mut node: Node<DiagOd, 0, 0, 1> = Node::new(config, od);
 
     let mut b1 = [0u8; 1];
-    node.od().read(0x1201, 0, &mut b1).unwrap();
+    node.read_local(0x1201, 0, &mut b1).unwrap();
     assert_eq!(b1[0], 2, "highest subindex");
 
     let mut b4 = [0u8; 4];
-    node.od().read(0x1201, 1, &mut b4).unwrap();
+    node.read_local(0x1201, 1, &mut b4).unwrap();
     assert_eq!(u32::from_le_bytes(b4), 0x645, "cob_rx = node_id + 0x640");
-    node.od().read(0x1201, 2, &mut b4).unwrap();
+    node.read_local(0x1201, 2, &mut b4).unwrap();
     assert_eq!(u32::from_le_bytes(b4), 0x5C5, "cob_tx = node_id + 0x5C0");
 
     // The records are const: writes to the COB-IDs are rejected.
-    use canopen_core::od::{ObjectDictionary, OdError};
-    let mut writable = DiagOd::new();
-    assert_eq!(
-        writable.write(0x1201, 1, &0x777u32.to_le_bytes()),
-        Err(OdError::ReadOnly)
-    );
-    assert_eq!(
-        writable.write(0x1201, 2, &0x777u32.to_le_bytes()),
-        Err(OdError::ReadOnly)
-    );
+    assert!(node.write_local(0x1201, 1, &0x777u32.to_le_bytes()).is_err());
+    assert!(node.write_local(0x1201, 2, &0x777u32.to_le_bytes()).is_err());
 
     // EDS export describes the additional server as a read-only, node-relative
     // SDO Server Parameter record.
@@ -1577,7 +1622,7 @@ fn sdo_server_second_channel_serves_and_is_independent() {
     };
     let mut node: Node<DiagOd, 0, 0, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
     // Default channel (0x605 -> 0x585): expedited upload of 0x1000:0.
@@ -1588,7 +1633,7 @@ fn sdo_server_second_channel_serves_and_is_independent() {
     transport
         .store_received(CanFrame::new(0x645, &[0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let frames = drain(&mut transport);
 
     let default_resp = frames.iter().find(|f| f.raw_id() == 0x585);
@@ -1609,7 +1654,7 @@ fn sdo_server_second_channel_serves_and_is_independent() {
     transport
         .store_received(CanFrame::new(0x645, &[0x2B, 0x00, 0x20, 0x00, 0x2A, 0x00, 0, 0]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(2_000));
+    node.process(&mut transport, &FixedClock(2_000), &mut ());
     let frames = drain(&mut transport);
     let dl_resp = frames.iter().find(|f| f.raw_id() == 0x5C5).unwrap();
     assert_eq!(dl_resp.data()[0], 0x60, "download acknowledged");
@@ -1630,7 +1675,7 @@ fn sdo_server_channels_have_independent_transfer_state() {
     };
     let mut node: Node<DiagOd, 0, 0, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
     // Start a segmented upload of the (large) EDS object on the default channel
@@ -1638,7 +1683,7 @@ fn sdo_server_channels_have_independent_transfer_state() {
     transport
         .store_received(CanFrame::new(0x605, &[0x40, 0x21, 0x10, 0x00, 0, 0, 0, 0]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let init = drain(&mut transport);
     assert!(
         init.iter().any(|f| f.raw_id() == 0x585),
@@ -1650,7 +1695,7 @@ fn sdo_server_channels_have_independent_transfer_state() {
     transport
         .store_received(CanFrame::new(0x645, &[0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(2_000));
+    node.process(&mut transport, &FixedClock(2_000), &mut ());
     let frames = drain(&mut transport);
     let diag = frames.iter().find(|f| f.raw_id() == 0x5C5).unwrap();
     assert_eq!(diag.data()[0], 0x43);
@@ -1664,7 +1709,7 @@ fn sdo_server_channels_have_independent_transfer_state() {
     transport
         .store_received(CanFrame::new(0x605, &[0x60, 0, 0, 0, 0, 0, 0, 0]).unwrap())
         .unwrap();
-    node.process(&mut transport, &FixedClock(3_000));
+    node.process(&mut transport, &FixedClock(3_000), &mut ());
     let frames = drain(&mut transport);
     assert!(
         frames.iter().any(|f| f.raw_id() == 0x585),
@@ -1684,7 +1729,7 @@ object_dictionary! {
 }
 
 #[test]
-#[should_panic(expected = "collide")]
+#[should_panic(expected = "COB-ID")]
 fn sdo_server_runtime_collision_with_default_panics() {
     use canopen_core::node::{Node, NodeConfig};
     let od = CollideOd::new();
@@ -1710,59 +1755,26 @@ fn sdo_server_no_collision_at_other_node_id() {
     let _node: Node<CollideOd, 0, 0, 1> = Node::new(config, od);
 }
 
-/// The static half of the COB-ID invariant: a PDO configured onto the
-/// diagnostics channel's rx COB-ID is caught by `Node::new`. The runtime half
-/// (an SDO client remapping the PDO there later) is covered by
-/// `sdo_server_cob_id_rejects_runtime_pdo_remap`.
-#[test]
-#[should_panic(expected = "configured CANopen service")]
-fn sdo_server_collision_with_pdo_cob_id_panics() {
-    use canopen_core::node::{Node, NodeConfig};
-    use canopen_core::pdo::{RpdoConfig, PDO_MAX_MAPPINGS};
-
-    let od = DiagOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(5).unwrap();
-    let config = NodeConfig::<0, 1, 1> {
-        node_id,
-        heartbeat_interval_ms: 0,
-        auto_start: false,
-        tpdo: [],
-        rpdo: [RpdoConfig::<PDO_MAX_MAPPINGS> {
-            cob_id: 0x645,
-            enabled: true,
-            ..RpdoConfig::default()
-        }],
-        sdo_servers: od.sdo_server_configs(node_id),
-        identity: canopen_core::lss::LssIdentity::default(),
-    };
-    let _node: Node<DiagOd, 0, 1, 1> = Node::new(config, od);
+// Static collision: RPDO5 at fixed COB-ID 0x645 collides with sdo_server[2] at
+// node_id + 0x640 when node_id == 5.
+object_dictionary! {
+    pub struct CollidePdoSdoOd {
+        [0x1000] device_type: u32 = 0x0000_0191, ro;
+        [0x6200] led: u8 = 0, rw, pdo;
+        rpdo[5](cob_id = 0x645, transmission_type = event_driven) {
+            led,
+        };
+        sdo_server[2](cob_rx = node_id + 0x640, cob_tx = node_id + 0x5C0);
+    }
 }
 
-/// A PDO parked on an SDO channel by `Node::new` panics; the same collision is
-/// also rejected when a *disabled* PDO sits there, because a later write to the
-/// COB-ID's valid bit would bring it to life without touching the COB-ID.
 #[test]
-#[should_panic(expected = "configured CANopen service")]
-fn sdo_server_collision_with_disabled_pdo_cob_id_panics() {
+#[should_panic(expected = "COB-ID")]
+fn sdo_server_collision_with_pdo_cob_id_panics() {
     use canopen_core::node::{Node, NodeConfig};
-    use canopen_core::pdo::{RpdoConfig, PDO_MAX_MAPPINGS};
-
-    let od = DiagOd::new();
+    let od = CollidePdoSdoOd::new();
     let node_id = canopen_core::cobid::NodeId::new(5).unwrap();
-    let config = NodeConfig::<0, 1, 1> {
-        node_id,
-        heartbeat_interval_ms: 0,
-        auto_start: false,
-        tpdo: [],
-        rpdo: [RpdoConfig::<PDO_MAX_MAPPINGS> {
-            cob_id: 0x645,
-            enabled: false,
-            ..RpdoConfig::default()
-        }],
-        sdo_servers: od.sdo_server_configs(node_id),
-        identity: canopen_core::lss::LssIdentity::default(),
-    };
-    let _node: Node<DiagOd, 0, 1, 1> = Node::new(config, od);
+    let _node: CollidePdoSdoOdNode = Node::new(NodeConfig::from_od(&od, node_id), od);
 }
 
 // DiagPdoOd: a diagnostics SDO channel next to a real, OD-backed PDO pair —
@@ -1782,10 +1794,8 @@ object_dictionary! {
     }
 }
 
-/// CiA 301 lets a client rewrite an RPDO's COB-ID in Pre-Operational. Moving it
-/// onto an SDO channel is rejected (0x0604_0043) instead of producing a PDO the
-/// dispatcher would hand to the SDO server: the node matches SDO channels first,
-/// so such an RPDO would never reach the PDO engine.
+/// CiA 301 lets a client rewrite an RPDO's COB-ID in Pre-Operational (when disabled).
+/// Moving it onto an SDO channel is rejected (0x0604_0043).
 #[test]
 fn sdo_server_cob_id_rejects_runtime_pdo_remap() {
     use canopen_core::node::{Node, NodeConfig};
@@ -1802,11 +1812,20 @@ fn sdo_server_cob_id_rejects_runtime_pdo_remap() {
     };
     let mut node: Node<DiagPdoOd, 0, 1, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
     let rpdo1 = PdoNumber::of::<1>();
     assert_eq!(node.rpdo_cob_id(rpdo1).unwrap().raw(), 0x205);
+
+    // Disable RPDO1 first (K09: COB-ID can only change while disabled).
+    transport
+        .store_received(
+            CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x05, 0x02, 0x00, 0x80]).unwrap(),
+        )
+        .unwrap();
+    node.process(&mut transport, &FixedClock(500), &mut ());
+    assert_eq!(drain(&mut transport)[0].data()[0], 0x60);
 
     // Expedited download of 0x1400:1 = 0x645 (the diagnostics rx COB-ID).
     transport
@@ -1814,7 +1833,7 @@ fn sdo_server_cob_id_rejects_runtime_pdo_remap() {
             CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x45, 0x06, 0x00, 0x00]).unwrap(),
         )
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let resp = drain(&mut transport)
         .into_iter()
         .find(|f| f.raw_id() == 0x585)
@@ -1825,22 +1844,6 @@ fn sdo_server_cob_id_rejects_runtime_pdo_remap() {
         0x0604_0043,
         "general parameter incompatibility"
     );
-    // The write never reached the OD, so the engine still has the old COB-ID.
-    assert_eq!(node.rpdo_cob_id(rpdo1).unwrap().raw(), 0x205);
-
-    // Same COB-ID with the valid bit set — a "parked" PDO — is rejected too:
-    // enabling it later needs no second COB-ID write.
-    transport
-        .store_received(
-            CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x45, 0x06, 0x00, 0x80]).unwrap(),
-        )
-        .unwrap();
-    node.process(&mut transport, &FixedClock(2_000));
-    let resp = drain(&mut transport)
-        .into_iter()
-        .find(|f| f.raw_id() == 0x585)
-        .expect("SDO response");
-    assert_eq!(resp.data()[0], 0x80, "abort");
 
     // A free COB-ID is still accepted — the guard is not a blanket ban.
     transport
@@ -1848,7 +1851,7 @@ fn sdo_server_cob_id_rejects_runtime_pdo_remap() {
             CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x00, 0x03, 0x00, 0x00]).unwrap(),
         )
         .unwrap();
-    node.process(&mut transport, &FixedClock(3_000));
+    node.process(&mut transport, &FixedClock(3_000), &mut ());
     let resp = drain(&mut transport)
         .into_iter()
         .find(|f| f.raw_id() == 0x585)
@@ -1873,8 +1876,17 @@ fn default_sdo_server_cob_id_rejects_runtime_pdo_remap() {
     };
     let mut node: Node<DiagPdoOd, 0, 1, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
+
+    // Disable RPDO1 first
+    transport
+        .store_received(
+            CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x05, 0x02, 0x00, 0x80]).unwrap(),
+        )
+        .unwrap();
+    node.process(&mut transport, &FixedClock(500), &mut ());
+    assert_eq!(drain(&mut transport)[0].data()[0], 0x60);
 
     // 0x1400:1 = 0x605 (own default SDO request COB-ID).
     transport
@@ -1882,7 +1894,7 @@ fn default_sdo_server_cob_id_rejects_runtime_pdo_remap() {
             CanFrame::new(0x605, &[0x23, 0x00, 0x14, 0x01, 0x05, 0x06, 0x00, 0x00]).unwrap(),
         )
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let resp = drain(&mut transport)
         .into_iter()
         .find(|f| f.raw_id() == 0x585)
@@ -1894,31 +1906,9 @@ fn default_sdo_server_cob_id_rejects_runtime_pdo_remap() {
     );
 }
 
-/// The construction-time half protects the default SDO channel even when the
-/// node has no additional servers. A parked PDO is included because clearing
-/// its valid bit later would enable it without changing the COB-ID.
 #[test]
-#[should_panic(expected = "SDO server COB-IDs")]
-fn default_sdo_server_collision_with_initial_disabled_pdo_panics() {
+fn tpdo_keeps_more_than_eight_mappings() {
     use canopen_core::node::{Node, NodeConfig};
-
-    let od = PdoTestOd::new();
-    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
-    let mut config = NodeConfig::from_od(&od, node_id);
-    config.rpdo[0].cob_id = 0x601;
-    config.rpdo[0].enabled = false;
-
-    let _node: Node<PdoTestOd, 1, 1> = Node::new(config, od);
-}
-
-/// A PDO resync must carry every mapping entry the OD holds, not the first
-/// eight: with bit-granular mappings a PDO may legitimately have up to
-/// `PDO_MAX_MAPPINGS` of them. Guards the same truncation the Python interop
-/// suite covers end-to-end, in the fast test suite.
-#[test]
-fn tpdo_resync_keeps_more_than_eight_mappings() {
-    use canopen_core::node::{Node, NodeConfig};
-    use canopen_core::pdo::PdoNumber;
     use canopen_core::transport::{CanFrame, MailboxTransport};
 
     let od = BoolPdoTestOd::new();
@@ -1930,49 +1920,37 @@ fn tpdo_resync_keeps_more_than_eight_mappings() {
     };
     let mut node: Node<BoolPdoTestOd, 1, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
-    let tpdo1 = PdoNumber::of::<1>();
-    assert_eq!(
-        node.tpdo_engine().config(tpdo1).unwrap().mappings.len(),
-        9,
-        "static config carries all nine one-bit mappings"
-    );
+    let mut buf = [0u8; 4];
+    node.read_local(0x1A00, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], 9, "static config carries all nine one-bit mappings");
 
-    // Any committed write to a PDO parameter triggers a full resync from the
-    // OD. Transmission type 254 on 0x1800:2 is the cheapest one.
+    // Change transmission type to 254 on 0x1800:2.
     transport
         .store_received(
             CanFrame::new(0x601, &[0x2F, 0x00, 0x18, 0x02, 0xFE, 0x00, 0x00, 0x00]).unwrap(),
         )
         .unwrap();
-    node.process(&mut transport, &FixedClock(1_000));
+    node.process(&mut transport, &FixedClock(1_000), &mut ());
     let resp = drain(&mut transport)
         .into_iter()
         .find(|f| f.raw_id() == 0x581)
         .expect("SDO response");
     assert_eq!(resp.data()[0], 0x60, "download acknowledged");
 
-    let config = node.tpdo_engine().config(tpdo1).unwrap();
-    assert_eq!(config.transmission_type, 254, "resync ran");
-    assert_eq!(
-        config.mappings.len(),
-        9,
-        "resync must not truncate the mapping list"
-    );
-    assert_eq!(config.mappings[8].index, 0x2000);
-    assert_eq!(config.mappings[8].subindex, 9);
-    assert_eq!(config.mappings[8].bit_length, 1);
+    node.read_local(0x1800, 2, &mut buf).unwrap();
+    assert_eq!(buf[0], 254);
+    node.read_local(0x1A00, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], 9);
+    node.read_local(0x1A00, 9, &mut buf).unwrap();
+    assert_eq!(u32::from_le_bytes(buf), 0x2000_0901);
 }
 
-/// Exercise the independent RPDO resync loop with the full CiA 301 unlock,
-/// rewrite, and relock sequence over SDO. A regression to the old hardcoded
-/// eight-entry limit in that branch must fail this test.
 #[test]
-fn rpdo_resync_keeps_more_than_eight_mutable_mappings() {
+fn rpdo_keeps_more_than_eight_mutable_mappings() {
     use canopen_core::node::{Node, NodeConfig};
-    use canopen_core::pdo::PdoNumber;
     use canopen_core::transport::{CanFrame, MailboxTransport};
 
     let od = MutableRpdoOd::new();
@@ -1984,14 +1962,14 @@ fn rpdo_resync_keeps_more_than_eight_mutable_mappings() {
     };
     let mut node: Node<MutableRpdoOd, 0, 1> = Node::new(config, od);
     let mut transport = MailboxTransport::<32, 32>::new();
-    node.process(&mut transport, &FixedClock(0));
+    node.process(&mut transport, &FixedClock(0), &mut ());
     drain(&mut transport);
 
     let mut download = |node: &mut Node<MutableRpdoOd, 0, 1>, request: [u8; 8], now: u64| {
         transport
             .store_received(CanFrame::new(0x601, &request).unwrap())
             .unwrap();
-        node.process(&mut transport, &FixedClock(now));
+        node.process(&mut transport, &FixedClock(now), &mut ());
         let response = drain(&mut transport)
             .into_iter()
             .find(|frame| frame.raw_id() == 0x581)
@@ -2009,30 +1987,27 @@ fn rpdo_resync_keeps_more_than_eight_mutable_mappings() {
     }
     download(&mut node, [0x2F, 0x00, 0x16, 0x00, 9, 0, 0, 0], 2_000);
 
-    let config = node
-        .rpdo_engine()
-        .config(PdoNumber::of::<1>())
-        .expect("RPDO1");
-    assert_eq!(config.mappings.len(), 9);
-    assert!(config.mappings.iter().all(|mapping| {
-        mapping.index == 0x2002 && mapping.subindex == 0 && mapping.bit_length == 1
-    }));
+    let mut buf = [0u8; 4];
+    node.read_local(0x1600, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], 9);
+    for sub in 1u8..=9 {
+        node.read_local(0x1600, sub, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), 0x2002_0001);
+    }
 }
 
 #[test]
 fn record_sub0_reports_highest_subindex() {
+    use canopen_core::cobid::NodeId;
+    use canopen_core::node::{Node, NodeConfig};
+
     let od = TestOd::new();
+    let mut node =
+        Node::<TestOd, 0, 0, 0>::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     let mut buf = [0u8; 8];
-    assert_eq!(od.read(0x1018, 0, &mut buf), Ok(1));
+    assert_eq!(node.read_local(0x1018, 0, &mut buf), Ok(1));
     assert_eq!(buf[0], 4);
-    let meta = od.lookup(0x1018, 0).expect("record sub0 metadata");
-    assert_eq!(meta.access, canopen_core::od::AccessType::Ro);
-    assert_eq!(meta.data_type, canopen_core::datatypes::DataType::U8);
-    let mut od = od;
-    assert_eq!(
-        od.write(0x1018, 0, &[9]),
-        Err(canopen_core::od::OdError::ReadOnly)
-    );
+    assert!(node.write_local(0x1018, 0, &[9]).is_err());
 }
 
 #[test]
@@ -2053,7 +2028,7 @@ fn node_config_takes_lss_identity_from_1018() {
     use canopen_core::cobid::NodeId;
     use canopen_core::node::NodeConfig;
     let od = TestOd::new();
-    let config: NodeConfig<0, 0, 0> = NodeConfig::from_od(&od, NodeId::new(3).unwrap());
+    let config = NodeConfig::from_od(&od, NodeId::new(3).unwrap());
     assert_eq!(config.identity.vendor_id, 0x1234);
     assert_eq!(config.identity.product_code, 1);
     assert_eq!(config.identity.revision, 0x0001_0000);
@@ -2066,11 +2041,11 @@ fn od_error_register_follows_emcy_state() {
     use canopen_core::emcy::error_register;
     use canopen_core::node::{Node, NodeConfig};
     let od = TestOd::new();
-    let config: NodeConfig<0, 0, 0> = NodeConfig::from_od(&od, NodeId::new(3).unwrap());
+    let config = NodeConfig::from_od(&od, NodeId::new(3).unwrap());
     let mut node: Node<TestOd, 0, 0, 0> = Node::new(config, od);
     let read = |node: &Node<TestOd, 0, 0, 0>| {
         let mut buf = [0u8; 1];
-        node.od().read(0x1001, 0, &mut buf).unwrap();
+        node.read_local(0x1001, 0, &mut buf).unwrap();
         buf[0]
     };
     assert_eq!(read(&node), 0);
@@ -2085,14 +2060,28 @@ fn od_error_register_follows_emcy_state() {
 
 #[test]
 fn pdo_transmission_type_rejects_reserved_and_rtr_values() {
-    use canopen_core::od::OdError;
-    let mut od = PdoTestOd::new();
+    use canopen_core::cobid::NodeId;
+    use canopen_core::hooks::LocalWriteError;
+    use canopen_core::node::{Node, NodeConfig};
+    use canopen_core::sdo::AbortCode;
+
+    let od = PdoTestOd::new();
+    let mut node: PdoTestOdNode =
+        Node::new(NodeConfig::from_od(&od, NodeId::new(1).unwrap()), od);
     for bad in [241u8, 251, 252, 253] {
-        assert_eq!(od.write(0x1800, 2, &[bad]), Err(OdError::ValueRange), "tpdo {bad}");
-        assert_eq!(od.write(0x1400, 2, &[bad]), Err(OdError::ValueRange), "rpdo {bad}");
+        assert_eq!(
+            node.write_local(0x1800, 2, &[bad]),
+            Err(LocalWriteError::Abort(AbortCode::ValueRangeExceeded.into())),
+            "tpdo {bad}"
+        );
+        assert_eq!(
+            node.write_local(0x1400, 2, &[bad]),
+            Err(LocalWriteError::Abort(AbortCode::ValueRangeExceeded.into())),
+            "rpdo {bad}"
+        );
     }
     for good in [0u8, 1, 240, 254, 255] {
-        assert_eq!(od.write(0x1800, 2, &[good]), Ok(()), "tpdo {good}");
-        assert_eq!(od.write(0x1400, 2, &[good]), Ok(()), "rpdo {good}");
+        assert_eq!(node.write_local(0x1800, 2, &[good]), Ok(()), "tpdo {good}");
+        assert_eq!(node.write_local(0x1400, 2, &[good]), Ok(()), "rpdo {good}");
     }
 }

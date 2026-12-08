@@ -18,6 +18,10 @@ impl HeartbeatProducer {
         }
     }
 
+    pub fn set_node_id(&mut self, node_id: NodeId) {
+        self.node_id = node_id;
+    }
+
     /// Set the heartbeat interval. 0 disables heartbeat.
     pub fn set_interval_ms(&mut self, ms: u16) {
         self.interval_us = ms as u64 * 1000;

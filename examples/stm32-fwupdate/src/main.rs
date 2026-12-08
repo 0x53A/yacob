@@ -340,7 +340,7 @@ async fn protocol_task() {
         NODE.lock(|cell| {
             let mut borrow = cell.borrow_mut();
             let node = borrow.as_mut().unwrap();
-            node.process(&mut transport, &clock);
+            node.process(&mut transport, &clock, &mut ());
         });
     }
 }
@@ -391,14 +391,10 @@ async fn main(spawner: Spawner) {
     let node_id = NodeId::new(2).unwrap();
     let od = FwUpdateOd::new();
     let mut node: Node<FwUpdateOd, 1, 0> = Node::new(
-        NodeConfig::<1, 0> {
-            node_id,
+        NodeConfig {
             heartbeat_interval_ms: 500,
             auto_start: true,
-            tpdo: od.tpdo_configs(node_id),
-            rpdo: [],
-            sdo_servers: [],
-            identity: canopen_core::LssIdentity::default(),
+            ..NodeConfig::from_od(&od, node_id)
         },
         od,
     );

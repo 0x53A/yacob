@@ -624,11 +624,11 @@ fn write_pdo_mapping_eds(
     // exact CiA 306 access type is `const` (read-only, value never changes).
     // Mutable = CiA 301 dynamic mapping, rw behind the unlock protocol.
     let access = match mapping_kind {
-        MappingKind::Mutable => "rw",
+        MappingKind::Mutable { .. } => "rw",
         MappingKind::Immutable => "const",
     };
     let exported_mapping_slots = match mapping_kind {
-        MappingKind::Mutable => PDO_MAX_MAPPINGS as u8,
+        MappingKind::Mutable { max } => max,
         MappingKind::Immutable => mappings.len() as u8,
     };
     write_record_header(out, index, name, exported_mapping_slots + 1);
@@ -641,7 +641,7 @@ fn write_pdo_mapping_eds(
     writeln!(out, "PDOMapping=0").unwrap();
     // Limits describe the writable value range, so they only carry meaning for a
     // mutable (rw) count. A const count can't be written — no range to advertise.
-    if mapping_kind == MappingKind::Mutable {
+    if matches!(mapping_kind, MappingKind::Mutable { .. }) {
         write_pdo_sub_limits(out, 0, exported_mapping_slots);
     }
     writeln!(out).unwrap();

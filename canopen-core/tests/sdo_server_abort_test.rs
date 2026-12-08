@@ -11,6 +11,9 @@ object_dictionary! {
         [0x1018] identity: record {
             [1] vendor_id: u32 = 1, ro;
         };
+        [0x2010] app_rec: record {
+            [1] field1: u32 = 1, ro;
+        };
         [0x2000] level: u16 = 0, rw;
         [0x2001] label: visible_string<4>, rw;
     }
@@ -30,10 +33,37 @@ fn request(od: &mut AbortOd, req: [u8; 8]) -> u32 {
 #[test]
 fn missing_subindex_of_existing_object() {
     let mut od = AbortOd::new();
-    let code = request(&mut od, [0x40, 0x18, 0x10, 0x09, 0, 0, 0, 0]);
+    // Application record missing subindex -> SubindexNotFound
+    let code = request(&mut od, [0x40, 0x10, 0x20, 0x09, 0, 0, 0, 0]);
     assert_eq!(code, AbortCode::SubindexNotFound as u32);
+    // Missing object -> ObjectNotFound
     let code = request(&mut od, [0x40, 0x99, 0x20, 0x00, 0, 0, 0, 0]);
     assert_eq!(code, AbortCode::ObjectNotFound as u32);
+
+    // Stack-owned 0x1018 missing subindex via Node -> SubindexNotFound
+    struct ZeroClock;
+    impl canopen_core::time::Clock for ZeroClock {
+        fn now_us(&self) -> u64 {
+            0
+        }
+    }
+    let od = AbortOd::new();
+    let node_id = canopen_core::cobid::NodeId::new(1).unwrap();
+    let mut node = AbortOdNode::new(canopen_core::node::NodeConfig::from_od(&od, node_id), od);
+    let mut transport = canopen_core::transport::MailboxTransport::<8, 8>::new();
+    node.process(&mut transport, &ZeroClock, &mut ());
+    while transport.next_to_transmit().is_some() {}
+    transport
+        .store_received(
+            canopen_core::transport::CanFrame::new(0x601, &[0x40, 0x18, 0x10, 0x09, 0, 0, 0, 0])
+                .unwrap(),
+        )
+        .unwrap();
+    node.process(&mut transport, &ZeroClock, &mut ());
+    let resp = transport.next_to_transmit().unwrap();
+    assert_eq!(resp.data()[0], 0x80);
+    let code = u32::from_le_bytes(resp.data()[4..8].try_into().unwrap());
+    assert_eq!(code, AbortCode::SubindexNotFound as u32);
 }
 
 #[test]

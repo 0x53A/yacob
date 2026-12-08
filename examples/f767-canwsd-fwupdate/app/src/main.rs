@@ -108,16 +108,18 @@ async fn main(spawner: Spawner) {
     spawner.spawn(fw::ws::canwsd_task(stack).unwrap());
 
     let mut od = AppOd::new();
-    od.vendor_id = fw::VENDOR_ID;
-    od.product_code = fw::PRODUCT_CODE_APP;
-    od.revision = meta.seq;
-    od.serial_number = fw::hal::serial_from_uid();
     od.device_name.push_str("F767 CANopen demo app").unwrap();
     let id = NodeId::new(fw::NODE_ID).unwrap();
     let node: AppOdNode = Node::new(
         NodeConfig {
             heartbeat_interval_ms: 500,
             auto_start: true,
+            identity: canopen_core::lss::LssIdentity {
+                vendor_id: fw::VENDOR_ID,
+                product_code: fw::PRODUCT_CODE_APP,
+                revision: meta.seq,
+                serial: fw::hal::serial_from_uid(),
+            },
             ..NodeConfig::from_od(&od, id)
         },
         od,
@@ -159,7 +161,7 @@ async fn protocol_task() -> ! {
     let mut transport = ChannelTransport;
     let clock = EmbassyClock;
     loop {
-        NODE.with(|node| node.process(&mut transport, &clock));
+        NODE.with(|node| node.process(&mut transport, &clock, &mut ()));
         Timer::after_millis(1).await;
     }
 }

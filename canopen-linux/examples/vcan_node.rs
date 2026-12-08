@@ -12,7 +12,6 @@
 //! In another terminal, use candump/cansend or the vcan_client example to interact.
 
 use canopen_core::cobid::NodeId;
-use canopen_core::lss::LssIdentity;
 use canopen_core::node::{Node, NodeConfig};
 use canopen_core::time::Clock;
 use canopen_core::transport::CanFrame;
@@ -96,10 +95,10 @@ object_dictionary! {
         //
         // The PDO 5 pair opts into CiA 301 dynamic mapping (the PDO 1 pair
         // keeps the immutable default — its meaning is a device invariant).
-        tpdo[5](cob_id = node_id + 0x1B0, transmission_type = 255, event_timer = 500, mapping = mutable) {
+        tpdo[5](cob_id = node_id + 0x1B0, transmission_type = 255, event_timer = 500, mapping = mutable(max = 64)) {
             input3,
         };
-        rpdo[5](cob_id = node_id + 0x230, transmission_type = 255, mapping = mutable) {
+        rpdo[5](cob_id = node_id + 0x230, transmission_type = 255, mapping = mutable(max = 64)) {
             output3,
         };
 
@@ -134,19 +133,9 @@ fn run_node(transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
     let node_id = NodeId::new(1).unwrap();
     let od = DemoOd::new();
 
-    let config = NodeConfig::<2, 2, 1> {
-        node_id,
+    let config = NodeConfig {
         heartbeat_interval_ms: 500,
-        auto_start: false,
-        tpdo: od.tpdo_configs(node_id),
-        rpdo: od.rpdo_configs(node_id),
-        sdo_servers: od.sdo_server_configs(node_id),
-        identity: LssIdentity {
-            vendor_id: 0xCAFE,
-            product_code: 0x0001,
-            revision: 0x00010000,
-            serial: 0x00000001,
-        },
+        ..NodeConfig::from_od(&od, node_id)
     };
 
     let mut node: Node<DemoOd, 2, 2, 1> = Node::new(config, od);
@@ -154,7 +143,7 @@ fn run_node(transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
     let mut deadline_error = false;
 
     loop {
-        node.process(transport, &clock);
+        node.process(transport, &clock, &mut ());
 
         // RPDO deadline monitoring is app-level policy. Enable by writing a
         // timeout to 0x1400/0x1404 sub 5 (in Pre-Operational). Two surfaces:

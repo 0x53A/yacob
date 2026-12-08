@@ -46,7 +46,6 @@
 //!    overflow, making it easy to detect if the queue is undersized.
 
 use canopen_core::cobid::NodeId;
-use canopen_core::lss::LssIdentity;
 use canopen_core::node::{Node, NodeConfig};
 use canopen_core::time::Clock;
 use canopen_core::transport::CanFrame;
@@ -225,19 +224,9 @@ fn run_node(transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
     let node_id = NodeId::new(3).unwrap();
     let od = SensorHubOd::new();
 
-    let config = NodeConfig::<2, 1> {
-        node_id,
+    let config = NodeConfig {
         heartbeat_interval_ms: 500,
-        auto_start: false,
-        tpdo: od.tpdo_configs(node_id),
-        rpdo: od.rpdo_configs(node_id),
-        sdo_servers: [],
-        identity: LssIdentity {
-            vendor_id: 0xCAFE,
-            product_code: 0x0003,
-            revision: 0x00010000,
-            serial: 0x00000003,
-        },
+        ..NodeConfig::from_od(&od, node_id)
     };
 
     // Note the const generics: 2 TPDOs, 1 RPDO, 32-event queue (more headroom
@@ -263,7 +252,7 @@ fn run_node(transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
     let mut last_print = Instant::now();
 
     loop {
-        node.process(transport, &clock);
+        node.process(transport, &clock, &mut ());
 
         // Update sensor readings every 10ms
         let readings = simulator.update();

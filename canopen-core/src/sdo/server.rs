@@ -1381,6 +1381,7 @@ mod tests {
     ];
 
     impl ObjectDictionary for TestOd {
+        type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             TEST_META
                 .iter()

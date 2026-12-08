@@ -32,9 +32,7 @@ pub(crate) fn flatten(entries: &[OdEntry]) -> Vec<FlatEntry> {
                     });
                 }
             }
-            EntryKind::Array(_) => {
-                // Arrays are handled separately in codegen
-            }
+            EntryKind::Array(_) => {}
         }
     }
     flat
@@ -78,7 +76,8 @@ impl ResolvedMapping {
     }
 }
 
-/// Resolve PDO field names to (index, subindex, bit_length) using the flat entry list.
+/// Resolve PDO field names to (index, subindex, bit_length) using the full flat entry list
+/// (including stack-owned `0x1001` so TPDOs can map the error register by its declared name).
 pub(crate) fn resolve_pdo_mappings(
     pdo: &PdoDef,
     flat: &[FlatEntry],
@@ -105,10 +104,12 @@ pub(crate) fn resolve_pdo_mappings(
         let entry = flat
             .iter()
             .find(|e| e.field_name == *field_name)
-            .ok_or_else(|| format!(
-                "{pdo_label} references unknown field `{field_name}`. \
-                 Make sure it is defined as a VAR or RECORD sub-entry in the OD.",
-            ))?;
+            .ok_or_else(|| {
+                format!(
+                    "{pdo_label} references unknown field `{field_name}`. \
+                     Make sure it is defined as a VAR or RECORD sub-entry in the OD.",
+                )
+            })?;
         if !entry.var.pdo_mappable {
             return Err(format!(
                 "{pdo_label} maps field `{field_name}` (0x{:04X}:{}) which is not PDO-mappable",
@@ -136,17 +137,88 @@ pub(crate) fn resolve_pdo_mappings(
     Ok(resolved)
 }
 
+fn access_tokens(access: AccessKind) -> TokenStream {
+    let ident = match access {
+        AccessKind::Ro => format_ident!("Ro"),
+        AccessKind::Rw => format_ident!("Rw"),
+        AccessKind::Wo => format_ident!("Wo"),
+        AccessKind::Const => format_ident!("Const"),
+    };
+    quote! { canopen_core::od::AccessType::#ident }
+}
+
+fn cob_id_source_tokens(spec: Option<CobIdSpec>, dir: PdoDirection, number: u16) -> TokenStream {
+    match spec {
+        Some(CobIdSpec::Absolute(id)) => {
+            quote! { canopen_core::comm::CobIdSource::Absolute(#id) }
+        }
+        Some(CobIdSpec::NodeRelative(raw)) => {
+            let base = (raw & 0x7FF) as u16;
+            let flags = raw & 0xE000_0000;
+            quote! { canopen_core::comm::CobIdSource::NodeRelative { base: #base, flags: #flags } }
+        }
+        None => {
+            let base: u16 = match dir {
+                PdoDirection::Tpdo => 0x180 + (number - 1) * 0x100,
+                PdoDirection::Rpdo => 0x200 + (number - 1) * 0x100,
+            };
+            quote! { canopen_core::comm::CobIdSource::NodeRelative { base: #base, flags: 0 } }
+        }
+    }
+}
+
+fn sdo_cob_source_tokens(spec: CobIdSpec) -> TokenStream {
+    match spec {
+        CobIdSpec::Absolute(id) => quote! { canopen_core::comm::CobIdSource::Absolute(#id) },
+        CobIdSpec::NodeRelative(raw) => {
+            let base = (raw & 0x7FF) as u16;
+            let flags = raw & 0xE000_0000;
+            quote! { canopen_core::comm::CobIdSource::NodeRelative { base: #base, flags: #flags } }
+        }
+    }
+}
+
+fn transmission_type_tokens(raw: u8) -> TokenStream {
+    match raw {
+        0 => quote! { canopen_core::pdo::TransmissionType::SyncAcyclic },
+        1..=240 => quote! { canopen_core::pdo::TransmissionType::SyncCyclic(#raw) },
+        254 => quote! { canopen_core::pdo::TransmissionType::EventDrivenManufacturer },
+        255 => quote! { canopen_core::pdo::TransmissionType::EventDriven },
+        other => quote! { canopen_core::pdo::TransmissionType::from_raw(#other).unwrap() },
+    }
+}
+
+fn expr_or_default(expr: &Option<syn::Expr>, default: TokenStream) -> TokenStream {
+    match expr {
+        Some(e) => quote! { (#e) },
+        None => default,
+    }
+}
+
+fn is_literal_0x80(expr: &syn::Expr) -> bool {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(li),
+        ..
+    }) = expr
+    {
+        return li.base10_parse::<u32>().ok() == Some(0x80);
+    }
+    false
+}
+
 pub fn generate(od: OdDefinition) -> TokenStream {
-    let flat = flatten(&od.entries);
+    let all_flat = flatten(&od.entries);
     let all_mappings = match od
         .pdos
         .iter()
-        .map(|pdo| resolve_pdo_mappings(pdo, &flat))
+        .map(|pdo| resolve_pdo_mappings(pdo, &all_flat))
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(mappings) => mappings,
         Err(error) => return syn::Error::new(od.name.span(), error).to_compile_error(),
     };
+
+    // EDS export consumes the same macro-time OdDefinition model (RFC §6.3).
     let eds_content = crate::eds_export::generate_eds(&od, &all_mappings);
     if let Some(path) = &od.export_eds_path {
         if let Err(message) = crate::eds_export::export_eds_file(&eds_content, path) {
@@ -157,7 +229,17 @@ pub fn generate(od: OdDefinition) -> TokenStream {
     let vis = &od.vis;
     let name = &od.name;
     let use_alloc = od.use_alloc;
-    let arrays = collect_arrays(&od.entries);
+
+    // Partition entries into application entries (stored in OD) and stack entries
+    // (initial configuration for COMM_DEFAULTS; not OD fields).
+    let app_entries: Vec<OdEntry> = od
+        .entries
+        .iter()
+        .filter(|e| !is_stack_index(e.index))
+        .cloned()
+        .collect();
+    let flat = flatten(&app_entries);
+    let arrays = collect_arrays(&app_entries);
 
     // Count TPDOs and RPDOs
     let tpdo_defs: Vec<&PdoDef> = od
@@ -172,9 +254,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         .collect();
     let tpdo_count = tpdo_defs.len();
     let rpdo_count = rpdo_defs.len();
-    let has_pdos = tpdo_count > 0 || rpdo_count > 0;
 
-    // Reject duplicate PDO numbers (they would collide on OD comm/mapping indices)
     for (label, defs) in [("tpdo", &tpdo_defs), ("rpdo", &rpdo_defs)] {
         let mut numbers: Vec<u16> = defs.iter().map(|p| p.number).collect();
         numbers.sort_unstable();
@@ -188,7 +268,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         od.pdos
             .iter()
             .zip(&all_mappings)
-            .filter_map(|(definition, mappings)| (definition.direction == direction).then_some(mappings))
+            .filter_map(|(definition, mappings)| {
+                (definition.direction == direction).then_some(mappings)
+            })
             .collect::<Vec<_>>()
     };
     let tpdo_resolved = mappings_for(PdoDirection::Tpdo);
@@ -197,8 +279,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
     // ---- Additional SDO servers (0x1201+) ----
     let sdo_servers = &od.sdo_servers;
     let sdo_count = sdo_servers.len();
-
-    // Reject duplicate server numbers (they map to the same OD record).
     {
         let mut nums: Vec<u16> = sdo_servers.iter().map(|s| s.number).collect();
         nums.sort_unstable();
@@ -209,16 +289,8 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             );
         }
     }
-    // Compile-time COB-ID collision check. Every rx/tx slot — including the
-    // default server's node-relative 0x600/0x580 + node_id — is compared against
-    // every other. Two slots collide statically when they are the same *kind*
-    // (both absolute, or both node-relative) and share a value: absolute-equals,
-    // node-relative-base-equals (collides for every node id), and a rx == tx
-    // within one server. This catches node-relative shadowing of the default
-    // server. The residual mixed absolute-vs-node-relative case depends on the
-    // runtime node id and is enforced by `Node::new`'s assert.
+    // Compile-time SDO server COB-ID collision check
     {
-        // (is_node_relative, value, human label)
         let mut slots: Vec<(bool, u32, String)> = vec![
             (
                 true,
@@ -251,79 +323,518 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             }
         }
     }
-    // A resolved-COB-ID expression (u16) for a spec: absolute value as-is, or
-    // node-relative base folded against `node_id` at runtime.
-    let resolve_cob = |spec: CobIdSpec| -> TokenStream {
-        match spec {
-            CobIdSpec::Absolute(id) => {
-                let id = id as u16;
-                quote! { #id }
-            }
-            CobIdSpec::NodeRelative(base) => {
-                let base = base as u16;
-                quote! { (#base + node_id.raw() as u16) }
+
+    // ---- Extract stack object defaults for COMM_DEFAULTS ----
+    let find_stack = |idx: u16| od.entries.iter().find(|e| e.index == idx);
+
+    let error_register_default = match find_stack(0x1001) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let pdo_mappable = v.pdo_mappable;
+            quote! { Some(canopen_core::comm::ErrorRegisterDefault { pdo_mappable: #pdo_mappable }) }
+        }
+        _ => quote! { None },
+    };
+
+    let sync_cob_id_default = match find_stack(0x1005) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0x80u32 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u32, #acc)) }
+        }
+        _ => quote! { None },
+    };
+
+    let sync_period_default = match find_stack(0x1006) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0u32 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u32, #acc)) }
+        }
+        _ => quote! { None },
+    };
+
+    let sync_window_default = match find_stack(0x1007) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0u32 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u32, #acc)) }
+        }
+        _ => quote! { None },
+    };
+
+    let sync_overflow_default = match find_stack(0x1019) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0u8 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u8, #acc)) }
+        }
+        _ => quote! { None },
+    };
+
+    fn extract_node_relative_offset(expr: &syn::Expr) -> Option<&syn::Expr> {
+        if let syn::Expr::Binary(bin) = expr {
+            if matches!(bin.op, syn::BinOp::Add(_)) {
+                let is_node_id = |e: &syn::Expr| {
+                    matches!(e, syn::Expr::Path(p) if p.path.is_ident("node_id"))
+                };
+                if is_node_id(&bin.left) {
+                    return Some(&bin.right);
+                }
+                if is_node_id(&bin.right) {
+                    return Some(&bin.left);
+                }
             }
         }
+        None
+    }
+
+    let emcy_cob_id_default = match find_stack(0x1014) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let cob = match &v.default_value {
+                None => quote! { canopen_core::comm::CobIdSource::NodeRelative { base: 0x080, flags: 0 } },
+                Some(expr) if is_literal_0x80(expr) => {
+                    quote! { canopen_core::comm::CobIdSource::NodeRelative { base: 0x080, flags: 0 } }
+                }
+                Some(expr) => {
+                    if let Some(offset) = extract_node_relative_offset(expr) {
+                        quote! {
+                            canopen_core::comm::CobIdSource::NodeRelative {
+                                base: ((#offset as u32) & 0x7FF) as u16,
+                                flags: (#offset as u32) & 0xE000_0000,
+                            }
+                        }
+                    } else {
+                        quote! { canopen_core::comm::CobIdSource::Absolute(#expr as u32) }
+                    }
+                }
+            };
+            let acc = access_tokens(v.access);
+            quote! { Some((#cob, #acc)) }
+        }
+        _ => quote! { None },
     };
-    // Struct field default (u32) for the OD's stored COB-ID: absolute value, or
-    // 0 for node-relative (resolved into the field by store_sdo_server_cob_ids).
-    let sdo_server_struct_fields: Vec<TokenStream> = if sdo_count > 0 {
-        vec![
-            quote! { pub sdo_server_cob_rx: [u32; #sdo_count] },
-            quote! { pub sdo_server_cob_tx: [u32; #sdo_count] },
-        ]
-    } else {
-        Vec::new()
+
+    let emcy_inhibit_default = match find_stack(0x1015) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0u16 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u16, #acc)) }
+        }
+        _ => quote! { None },
     };
-    let sdo_server_field_defaults: Vec<TokenStream> = if sdo_count > 0 {
-        let rx: Vec<TokenStream> = sdo_servers
-            .iter()
-            .map(|s| match s.cob_rx {
-                CobIdSpec::Absolute(id) => quote! { #id },
-                CobIdSpec::NodeRelative(_) => quote! { 0 },
-            })
-            .collect();
-        let tx: Vec<TokenStream> = sdo_servers
-            .iter()
-            .map(|s| match s.cob_tx {
-                CobIdSpec::Absolute(id) => quote! { #id },
-                CobIdSpec::NodeRelative(_) => quote! { 0 },
-            })
-            .collect();
-        vec![
-            quote! { sdo_server_cob_rx: [#(#rx),*] },
-            quote! { sdo_server_cob_tx: [#(#tx),*] },
-        ]
-    } else {
-        Vec::new()
+
+    let hb_producer_default = match find_stack(0x1017) {
+        Some(OdEntry {
+            kind: EntryKind::Var(v),
+            ..
+        }) => {
+            let val = expr_or_default(&v.default_value, quote! { 0u16 });
+            let acc = access_tokens(v.access);
+            quote! { Some((#val as u16, #acc)) }
+        }
+        _ => quote! { None },
     };
-    // Resolved-config items for the `sdo_server_configs` method / config source.
-    let sdo_config_items: Vec<TokenStream> = sdo_servers
+
+    let (hb_count, hb_consumer_access_default, hb_consumer_slot_access_default, hb_consumer_values): (
+        usize,
+        TokenStream,
+        TokenStream,
+        Vec<TokenStream>,
+    ) = match find_stack(0x1016) {
+        Some(OdEntry {
+            kind: EntryKind::Array(a),
+            ..
+        }) => {
+            let acc = access_tokens(a.access);
+            let vals = vec![quote! { 0u32 }; a.count];
+            (a.count, quote! { Some(#acc) }, quote! { None }, vals)
+        }
+        Some(OdEntry {
+            kind: EntryKind::Record(subs),
+            ..
+        }) => {
+            let max_sub = subs.iter().map(|s| s.subindex).max().unwrap_or(0) as usize;
+            let mut vals = vec![quote! { 0u32 }; max_sub];
+            let mut slot_accs = vec![quote! { None }; max_sub];
+            for sub in subs {
+                if sub.subindex >= 1 {
+                    let idx = (sub.subindex - 1) as usize;
+                    vals[idx] = expr_or_default(&sub.var.default_value, quote! { 0u32 });
+                    let acc = access_tokens(sub.var.access);
+                    slot_accs[idx] = quote! { Some(#acc) };
+                }
+            }
+            (
+                max_sub,
+                quote! { None },
+                quote! { Some(&[#(#slot_accs),*]) },
+                vals,
+            )
+        }
+        _ => (0, quote! { None }, quote! { None }, Vec::new()),
+    };
+
+    let has_default_sdo = find_stack(0x1200).is_some();
+
+    let identity_default = match find_stack(0x1018) {
+        Some(OdEntry {
+            kind: EntryKind::Record(subs),
+            ..
+        }) => {
+            let max_sub = subs.iter().map(|s| s.subindex).max().unwrap_or(0);
+            let mut present_mask: u8 = 0;
+            for s in subs {
+                if (1..=4).contains(&s.subindex) {
+                    present_mask |= 1u8 << (s.subindex - 1);
+                }
+            }
+            let sub_val = |n: u8| {
+                subs.iter()
+                    .find(|s| s.subindex == n)
+                    .map(|s| expr_or_default(&s.var.default_value, quote! { 0u32 }))
+                    .unwrap_or_else(|| quote! { 0u32 })
+            };
+            let vendor = sub_val(1);
+            let product = sub_val(2);
+            let revision = sub_val(3);
+            let serial = sub_val(4);
+            quote! {
+                Some(canopen_core::comm::IdentityDefault {
+                    max_sub: #max_sub,
+                    present_mask: #present_mask,
+                    identity: canopen_core::lss::LssIdentity {
+                        vendor_id: #vendor as u32,
+                        product_code: #product as u32,
+                        revision: #revision as u32,
+                        serial: #serial as u32,
+                    },
+                })
+            }
+        }
+        _ => quote! { None },
+    };
+
+    // ---- Build PdoDefault arrays for COMM_DEFAULTS ----
+    let make_pdo_default_tokens =
+        |pdo: &PdoDef, mappings: &[ResolvedMapping]| -> TokenStream {
+            let num = pdo.number;
+            let cob = cob_id_source_tokens(pdo.cob_id, pdo.direction, pdo.number);
+            let tt = transmission_type_tokens(pdo.transmission_type);
+            let inh = pdo.inhibit_time;
+            let timer = pdo.event_timer;
+            let map_items: Vec<TokenStream> = mappings
+                .iter()
+                .map(|m| {
+                    let idx = m.index;
+                    let sub = m.subindex;
+                    let bits = m.bit_length;
+                    quote! {
+                        canopen_core::pdo::PdoMapping {
+                            index: #idx,
+                            subindex: #sub,
+                            bit_length: #bits,
+                        }
+                    }
+                })
+                .collect();
+            let kind = match pdo.mapping {
+                MappingKind::Immutable => {
+                    quote! { canopen_core::comm::MappingKindDefault::Immutable }
+                }
+                MappingKind::Mutable { max } => {
+                    quote! { canopen_core::comm::MappingKindDefault::Mutable { max: #max } }
+                }
+            };
+            quote! {
+                canopen_core::comm::PdoDefault {
+                    number: canopen_core::pdo::PdoNumber::of::<#num>(),
+                    comm: canopen_core::comm::PdoComm {
+                        cob: #cob,
+                        transmission_type: #tt,
+                        inhibit_100us: #inh,
+                        timer_ms: #timer,
+                        sync_start: 0,
+                    },
+                    mapping: &[#(#map_items),*],
+                    kind: #kind,
+                }
+            }
+        };
+
+    let tpdo_default_items: Vec<TokenStream> = tpdo_defs
+        .iter()
+        .zip(&tpdo_resolved)
+        .map(|(p, m)| make_pdo_default_tokens(p, m))
+        .collect();
+    let rpdo_default_items: Vec<TokenStream> = rpdo_defs
+        .iter()
+        .zip(&rpdo_resolved)
+        .map(|(p, m)| make_pdo_default_tokens(p, m))
+        .collect();
+
+    let sdo_default_items: Vec<TokenStream> = sdo_servers
         .iter()
         .map(|s| {
             let number = s.number;
-            let rx = resolve_cob(s.cob_rx);
-            let tx = resolve_cob(s.cob_tx);
+            let rx = sdo_cob_source_tokens(s.cob_rx);
+            let tx = sdo_cob_source_tokens(s.cob_tx);
             quote! {
-                canopen_core::sdo::SdoServerConfig { number: #number, cob_rx: #rx, cob_tx: #tx }
-            }
-        })
-        .collect();
-    // Mirror-back statements for store_sdo_server_cob_ids.
-    let sdo_store_items: Vec<TokenStream> = sdo_servers
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let rx = resolve_cob(s.cob_rx);
-            let tx = resolve_cob(s.cob_tx);
-            quote! {
-                self.sdo_server_cob_rx[#i] = (#rx) as u32;
-                self.sdo_server_cob_tx[#i] = (#tx) as u32;
+                canopen_core::comm::SdoServerParams {
+                    number: #number,
+                    cob_rx: #rx,
+                    cob_tx: #tx,
+                }
             }
         })
         .collect();
 
-    // ---- Generate user-defined struct fields ----
+    let comm_defaults_name = format_ident!("{}_COMM_DEFAULTS", to_screaming_snake(&name.to_string()));
+    let comm_defaults_const = quote! {
+        const #comm_defaults_name: canopen_core::comm::CommDefaults = canopen_core::comm::CommDefaults {
+            error_register: #error_register_default,
+            sync_cob_id: #sync_cob_id_default,
+            sync_period_us: #sync_period_default,
+            sync_window_us: #sync_window_default,
+            sync_counter_overflow: #sync_overflow_default,
+            emcy_cob_id: #emcy_cob_id_default,
+            emcy_inhibit_100us: #emcy_inhibit_default,
+            hb_producer: #hb_producer_default,
+            hb_consumer_access: #hb_consumer_access_default,
+            hb_consumer_slot_access: #hb_consumer_slot_access_default,
+            identity: #identity_default,
+            has_store_eds: true,
+            has_default_sdo: #has_default_sdo,
+            tpdos: &[#(#tpdo_default_items),*],
+            rpdos: &[#(#rpdo_default_items),*],
+            hb_consumers: &[#(#hb_consumer_values as u32),*],
+            sdo_servers: &[#(#sdo_default_items),*],
+        };
+    };
+
+    // ---- Generate per-device CommStorage struct (#name + "Comm") ----
+    let comm_name = format_ident!("{}Comm", name);
+    let mut comm_struct_fields: Vec<TokenStream> = vec![
+        quote! { tpdo_comm: [canopen_core::comm::PdoComm; #tpdo_count] },
+        quote! { rpdo_comm: [canopen_core::comm::PdoComm; #rpdo_count] },
+        quote! { hb_consumers: [u32; #hb_count] },
+    ];
+    let mut comm_default_inits: Vec<TokenStream> = vec![
+        quote! { tpdo_comm: [canopen_core::comm::PdoComm::DISABLED; #tpdo_count] },
+        quote! { rpdo_comm: [canopen_core::comm::PdoComm::DISABLED; #rpdo_count] },
+        quote! { hb_consumers: [0u32; #hb_count] },
+    ];
+    let mut comm_restore_stmts: Vec<TokenStream> = Vec::new();
+    let mut tpdo_mapping_arms: Vec<TokenStream> = Vec::new();
+    let mut tpdo_mapping_mut_arms: Vec<TokenStream> = Vec::new();
+    let mut rpdo_mapping_arms: Vec<TokenStream> = Vec::new();
+    let mut rpdo_mapping_mut_arms: Vec<TokenStream> = Vec::new();
+
+    for (i, pdo) in tpdo_defs.iter().enumerate() {
+        comm_restore_stmts.push(quote! {
+            self.tpdo_comm[#i] = #comm_defaults_name.tpdos[#i].comm;
+        });
+        match pdo.mapping {
+            MappingKind::Immutable => {
+                tpdo_mapping_arms.push(quote! {
+                    #i => {
+                        let m = #comm_defaults_name.tpdos[#i].mapping;
+                        canopen_core::comm::MappingView {
+                            entries: m,
+                            active: m.len() as u8,
+                            mutable: false,
+                        }
+                    }
+                });
+            }
+            MappingKind::Mutable { max } => {
+                let max_usize = max as usize;
+                let map_field = format_ident!("tpdo_map_{i}");
+                let act_field = format_ident!("tpdo_active_{i}");
+                comm_struct_fields.push(quote! { #map_field: [canopen_core::pdo::PdoMapping; #max_usize] });
+                comm_struct_fields.push(quote! { #act_field: u8 });
+                comm_default_inits.push(quote! { #map_field: [canopen_core::pdo::PdoMapping { index: 0, subindex: 0, bit_length: 0 }; #max_usize] });
+                comm_default_inits.push(quote! { #act_field: 0 });
+                comm_restore_stmts.push(quote! {
+                    {
+                        let src = #comm_defaults_name.tpdos[#i].mapping;
+                        self.#map_field = [canopen_core::pdo::PdoMapping { index: 0, subindex: 0, bit_length: 0 }; #max_usize];
+                        self.#map_field[..src.len()].copy_from_slice(src);
+                        self.#act_field = src.len() as u8;
+                    }
+                });
+                tpdo_mapping_arms.push(quote! {
+                    #i => canopen_core::comm::MappingView {
+                        entries: &self.#map_field,
+                        active: self.#act_field,
+                        mutable: true,
+                    }
+                });
+                tpdo_mapping_mut_arms.push(quote! {
+                    #i => Some((&mut self.#map_field[..], &mut self.#act_field))
+                });
+            }
+        }
+    }
+
+    for (i, pdo) in rpdo_defs.iter().enumerate() {
+        comm_restore_stmts.push(quote! {
+            self.rpdo_comm[#i] = #comm_defaults_name.rpdos[#i].comm;
+        });
+        match pdo.mapping {
+            MappingKind::Immutable => {
+                rpdo_mapping_arms.push(quote! {
+                    #i => {
+                        let m = #comm_defaults_name.rpdos[#i].mapping;
+                        canopen_core::comm::MappingView {
+                            entries: m,
+                            active: m.len() as u8,
+                            mutable: false,
+                        }
+                    }
+                });
+            }
+            MappingKind::Mutable { max } => {
+                let max_usize = max as usize;
+                let map_field = format_ident!("rpdo_map_{i}");
+                let act_field = format_ident!("rpdo_active_{i}");
+                comm_struct_fields.push(quote! { #map_field: [canopen_core::pdo::PdoMapping; #max_usize] });
+                comm_struct_fields.push(quote! { #act_field: u8 });
+                comm_default_inits.push(quote! { #map_field: [canopen_core::pdo::PdoMapping { index: 0, subindex: 0, bit_length: 0 }; #max_usize] });
+                comm_default_inits.push(quote! { #act_field: 0 });
+                comm_restore_stmts.push(quote! {
+                    {
+                        let src = #comm_defaults_name.rpdos[#i].mapping;
+                        self.#map_field = [canopen_core::pdo::PdoMapping { index: 0, subindex: 0, bit_length: 0 }; #max_usize];
+                        self.#map_field[..src.len()].copy_from_slice(src);
+                        self.#act_field = src.len() as u8;
+                    }
+                });
+                rpdo_mapping_arms.push(quote! {
+                    #i => canopen_core::comm::MappingView {
+                        entries: &self.#map_field,
+                        active: self.#act_field,
+                        mutable: true,
+                    }
+                });
+                rpdo_mapping_mut_arms.push(quote! {
+                    #i => Some((&mut self.#map_field[..], &mut self.#act_field))
+                });
+            }
+        }
+    }
+
+    if hb_count > 0 {
+        comm_restore_stmts.push(quote! {
+            self.hb_consumers.copy_from_slice(#comm_defaults_name.hb_consumers);
+        });
+    }
+
+    let comm_struct_def = quote! {
+        #vis struct #comm_name {
+            #(#comm_struct_fields,)*
+        }
+
+        impl canopen_core::comm::CommStorage for #comm_name {
+            const TPDO: usize = #tpdo_count;
+            const RPDO: usize = #rpdo_count;
+            const SDO: usize = #sdo_count;
+            const HB: usize = #hb_count;
+
+            fn defaults(_d: &'static canopen_core::comm::CommDefaults) -> Self {
+                let mut s = Self {
+                    #(#comm_default_inits,)*
+                };
+                s.restore_defaults(_d);
+                s
+            }
+
+            fn restore_defaults(&mut self, _d: &'static canopen_core::comm::CommDefaults) {
+                #(#comm_restore_stmts)*
+            }
+
+            fn pdo_number(&self, dir: canopen_core::comm::PdoDir, slot: usize) -> Option<canopen_core::pdo::PdoNumber> {
+                match dir {
+                    canopen_core::comm::PdoDir::Tx => #comm_defaults_name.tpdos.get(slot).map(|p| p.number),
+                    canopen_core::comm::PdoDir::Rx => #comm_defaults_name.rpdos.get(slot).map(|p| p.number),
+                }
+            }
+
+            fn pdo(&self, dir: canopen_core::comm::PdoDir, slot: usize) -> &canopen_core::comm::PdoComm {
+                match dir {
+                    canopen_core::comm::PdoDir::Tx => &self.tpdo_comm[slot],
+                    canopen_core::comm::PdoDir::Rx => &self.rpdo_comm[slot],
+                }
+            }
+
+            fn pdo_mut(&mut self, dir: canopen_core::comm::PdoDir, slot: usize) -> &mut canopen_core::comm::PdoComm {
+                match dir {
+                    canopen_core::comm::PdoDir::Tx => &mut self.tpdo_comm[slot],
+                    canopen_core::comm::PdoDir::Rx => &mut self.rpdo_comm[slot],
+                }
+            }
+
+            fn mapping(&self, dir: canopen_core::comm::PdoDir, slot: usize) -> canopen_core::comm::MappingView<'_> {
+                match dir {
+                    canopen_core::comm::PdoDir::Tx => match slot {
+                        #(#tpdo_mapping_arms,)*
+                        _ => canopen_core::comm::MappingView { entries: &[], active: 0, mutable: false },
+                    },
+                    canopen_core::comm::PdoDir::Rx => match slot {
+                        #(#rpdo_mapping_arms,)*
+                        _ => canopen_core::comm::MappingView { entries: &[], active: 0, mutable: false },
+                    },
+                }
+            }
+
+            fn mapping_mut(&mut self, dir: canopen_core::comm::PdoDir, slot: usize) -> Option<(&mut [canopen_core::pdo::PdoMapping], &mut u8)> {
+                match dir {
+                    canopen_core::comm::PdoDir::Tx => match slot {
+                        #(#tpdo_mapping_mut_arms,)*
+                        _ => None,
+                    },
+                    canopen_core::comm::PdoDir::Rx => match slot {
+                        #(#rpdo_mapping_mut_arms,)*
+                        _ => None,
+                    },
+                }
+            }
+
+            fn hb_consumers(&self) -> &[u32] {
+                &self.hb_consumers
+            }
+
+            fn hb_consumers_mut(&mut self) -> &mut [u32] {
+                &mut self.hb_consumers
+            }
+
+            fn sdo_servers(&self) -> &[canopen_core::comm::SdoServerParams] {
+                #comm_defaults_name.sdo_servers
+            }
+        }
+    };
+
+    // ---- Generate application struct fields & defaults ----
     let struct_fields: Vec<TokenStream> = flat
         .iter()
         .map(|e| {
@@ -353,17 +864,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             }
         })
         .collect();
-
-    // Track whether any field has a non-const default (non-empty string literal)
-    let _has_nonconst_default = flat.iter().any(|e| {
-        let ty_str = e.var.type_name.to_string();
-        if ty_str == "visible_string" {
-            // If there's a string default value, it's non-const
-            e.var.default_value.is_some()
-        } else {
-            false
-        }
-    });
 
     let field_defaults: Vec<TokenStream> = flat
         .iter()
@@ -397,7 +897,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             } else if let Some(ref default_expr) = e.var.default_value {
                 quote! { #fname: #default_expr }
             } else {
-                // No default provided — use zero/default
                 let ty = rust_repr_type(&e.var.type_name);
                 if ty_str == "bool" {
                     quote! { #fname: false }
@@ -412,7 +911,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         })
         .collect();
 
-    // ---- Generate array struct fields and defaults ----
+    // ---- Generate application array fields and defaults ----
     let array_struct_fields: Vec<TokenStream> = arrays
         .iter()
         .map(|a| {
@@ -442,14 +941,13 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         })
         .collect();
 
-    // ---- Generate array read/write/meta ----
+    // ---- Generate metadata + read/write/write_local arms for application entries ----
     let mut array_read_arms: Vec<TokenStream> = Vec::new();
     let mut array_write_arms: Vec<TokenStream> = Vec::new();
+    let mut array_write_local_arms: Vec<TokenStream> = Vec::new();
     let mut array_meta_entries: Vec<TokenStream> = Vec::new();
 
-    // Record sub0 ("highest sub-index supported", u8, ro). CiA 301 requires
-    // it and the exported EDS declares it; the DSL rejects a declared `[0]`.
-    for entry in &od.entries {
+    for entry in &app_entries {
         if let EntryKind::Record(subs) = &entry.kind {
             let index = entry.index;
             let max_sub = subs.iter().map(|s| s.subindex).max().unwrap_or(0);
@@ -467,6 +965,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 (#index, 0) => { buf[0] = #max_sub; Ok(1) }
             });
             array_write_arms.push(quote! {
+                (#index, 0) => Err(canopen_core::od::OdError::ReadOnly),
+            });
+            array_write_local_arms.push(quote! {
                 (#index, 0) => Err(canopen_core::od::OdError::ReadOnly),
             });
         }
@@ -490,7 +991,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         let dt_ident = format_ident!("{}", dt);
         let entry_name = fname.to_string();
 
-        // sub0: number of entries (u8, ro)
         array_meta_entries.push(quote! {
             canopen_core::od::OdEntryMeta {
                 index: #index, subindex: 0,
@@ -501,15 +1001,16 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 max_size: None,
             }
         });
-
         array_read_arms.push(quote! {
             (#index, 0) => { buf[0] = #count; Ok(1) }
         });
         array_write_arms.push(quote! {
             (#index, 0) => Err(canopen_core::od::OdError::ReadOnly),
         });
+        array_write_local_arms.push(quote! {
+            (#index, 0) => Err(canopen_core::od::OdError::ReadOnly),
+        });
 
-        // sub1..N: array elements
         for sub in 1..=count {
             array_meta_entries.push(quote! {
                 canopen_core::od::OdEntryMeta {
@@ -525,10 +1026,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
 
         let size = type_size(&ty_str).expect("unsupported array element type");
 
-        // Read arm with range match
         if matches!(a.def.access, AccessKind::Wo) {
             array_read_arms.push(quote! {
-                (#index, sub @ 1..=#count) => Err(canopen_core::od::OdError::WriteOnly),
+                (#index, 1..=#count) => Err(canopen_core::od::OdError::WriteOnly),
             });
         } else if size == 1 {
             if ty_str == "bool" {
@@ -556,44 +1056,38 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             });
         }
 
-        // Write arm with range match
-        if matches!(a.def.access, AccessKind::Ro | AccessKind::Const) {
-            array_write_arms.push(quote! {
-                (#index, sub @ 1..=#count) => Err(canopen_core::od::OdError::ReadOnly),
-            });
-        } else if ty_str == "bool" {
-            array_write_arms.push(quote! {
+        let write_body = if ty_str == "bool" {
+            quote! {
                 (#index, sub @ 1..=#count) => {
                     if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
                     self.#fname[(sub as usize) - 1] = data[0] != 0;
                     Ok(())
                 }
-            });
+            }
         } else if size == 1 {
-            array_write_arms.push(quote! {
+            quote! {
                 (#index, sub @ 1..=#count) => {
                     if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
                     self.#fname[(sub as usize) - 1] = data[0] as #ty;
                     Ok(())
                 }
-            });
+            }
         } else if size == 3 {
-            // i24/u24: 3 wire bytes into a 4-byte Rust repr, sign/zero-extended.
             let ext = if ty_str == "i24" {
                 quote! { if (data[2] & 0x80) != 0 { 0xFF } else { 0x00 } }
             } else {
                 quote! { 0x00 }
             };
-            array_write_arms.push(quote! {
+            quote! {
                 (#index, sub @ 1..=#count) => {
                     if data.len() != 3 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
                     let ext: u8 = #ext;
                     self.#fname[(sub as usize) - 1] = <#ty>::from_le_bytes([data[0], data[1], data[2], ext]);
                     Ok(())
                 }
-            });
+            }
         } else {
-            array_write_arms.push(quote! {
+            quote! {
                 (#index, sub @ 1..=#count) => {
                     if data.len() != #size { return Err(canopen_core::od::OdError::DataTypeMismatch); }
                     let mut arr = [0u8; #size];
@@ -601,123 +1095,20 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                     self.#fname[(sub as usize) - 1] = #ty::from_le_bytes(arr);
                     Ok(())
                 }
+            }
+        };
+
+        array_write_local_arms.push(write_body.clone());
+        if matches!(a.def.access, AccessKind::Ro | AccessKind::Const) {
+            array_write_arms.push(quote! {
+                (#index, 1..=#count) => Err(canopen_core::od::OdError::ReadOnly),
             });
+        } else {
+            array_write_arms.push(write_body);
         }
     }
 
-    // ---- Generate PDO struct fields and defaults ----
-    let pdo_struct_fields = if has_pdos {
-        let tc = tpdo_count;
-        let rc = rpdo_count;
-        let mut fields = Vec::new();
-        if tc > 0 {
-            fields.push(quote! { pub tpdo_cob_id: [u32; #tc] });
-            fields.push(quote! { pub tpdo_transmission_type: [u8; #tc] });
-            fields.push(quote! { pub tpdo_inhibit_time: [u16; #tc] });
-            fields.push(quote! { pub tpdo_event_timer: [u16; #tc] });
-            fields.push(quote! { pub tpdo_mapping_count: [u8; #tc] });
-            fields.push(
-                quote! { pub tpdo_mappings: [[u32; canopen_core::pdo::PDO_MAX_MAPPINGS]; #tc] },
-            );
-        }
-        if rc > 0 {
-            fields.push(quote! { pub rpdo_cob_id: [u32; #rc] });
-            fields.push(quote! { pub rpdo_transmission_type: [u8; #rc] });
-            // CiA 301 event timer (comm param sub 5): RPDO deadline monitoring, ms.
-            fields.push(quote! { pub rpdo_deadline: [u16; #rc] });
-            fields.push(quote! { pub rpdo_mapping_count: [u8; #rc] });
-            fields.push(
-                quote! { pub rpdo_mappings: [[u32; canopen_core::pdo::PDO_MAX_MAPPINGS]; #rc] },
-            );
-        }
-        fields
-    } else {
-        Vec::new()
-    };
-
-    let pdo_field_defaults = if has_pdos {
-        let mut defaults = Vec::new();
-        if tpdo_count > 0 {
-            // Build arrays of default values from the PdoDef list
-            let cob_ids: Vec<TokenStream> = tpdo_defs
-                .iter()
-                .map(|p| {
-                    match p.cob_id {
-                        Some(CobIdSpec::Absolute(id)) => quote! { #id },
-                        // 0 = resolved at runtime with node_id (predefined
-                        // default or node-relative base)
-                        Some(CobIdSpec::NodeRelative(base)) => {
-                            let flags = base & 0xC000_0000;
-                            quote! { #flags }
-                        }
-                        None => quote! { 0 },
-                    }
-                })
-                .collect();
-            let tt: Vec<u8> = tpdo_defs.iter().map(|p| p.transmission_type).collect();
-            let inh: Vec<u16> = tpdo_defs.iter().map(|p| p.inhibit_time).collect();
-            let evt: Vec<u16> = tpdo_defs.iter().map(|p| p.event_timer).collect();
-            let map_counts: Vec<u8> = tpdo_resolved.iter().map(|m| m.len() as u8).collect();
-            let map_arrays: Vec<TokenStream> = tpdo_resolved
-                .iter()
-                .map(|mappings| {
-                    let mut vals = [0u32; PDO_MAX_MAPPINGS];
-                    for (i, m) in mappings.iter().enumerate() {
-                        vals[i] = m.raw();
-                    }
-                    let v = vals;
-                    quote! { [#(#v),*] }
-                })
-                .collect();
-
-            defaults.push(quote! { tpdo_cob_id: [#(#cob_ids),*] });
-            defaults.push(quote! { tpdo_transmission_type: [#(#tt),*] });
-            defaults.push(quote! { tpdo_inhibit_time: [#(#inh),*] });
-            defaults.push(quote! { tpdo_event_timer: [#(#evt),*] });
-            defaults.push(quote! { tpdo_mapping_count: [#(#map_counts),*] });
-            defaults.push(quote! { tpdo_mappings: [#(#map_arrays),*] });
-        }
-        if rpdo_count > 0 {
-            let cob_ids: Vec<TokenStream> = rpdo_defs
-                .iter()
-                .map(|p| match p.cob_id {
-                    Some(CobIdSpec::Absolute(id)) => quote! { #id },
-                    Some(CobIdSpec::NodeRelative(base)) => {
-                        let flags = base & 0xC000_0000;
-                        quote! { #flags }
-                    }
-                    None => quote! { 0 },
-                })
-                .collect();
-            let tt: Vec<u8> = rpdo_defs.iter().map(|p| p.transmission_type).collect();
-            let deadline: Vec<u16> = rpdo_defs.iter().map(|p| p.event_timer).collect();
-            let map_counts: Vec<u8> = rpdo_resolved.iter().map(|m| m.len() as u8).collect();
-            let map_arrays: Vec<TokenStream> = rpdo_resolved
-                .iter()
-                .map(|mappings| {
-                    let mut vals = [0u32; PDO_MAX_MAPPINGS];
-                    for (i, m) in mappings.iter().enumerate() {
-                        vals[i] = m.raw();
-                    }
-                    let v = vals;
-                    quote! { [#(#v),*] }
-                })
-                .collect();
-
-            defaults.push(quote! { rpdo_cob_id: [#(#cob_ids),*] });
-            defaults.push(quote! { rpdo_transmission_type: [#(#tt),*] });
-            defaults.push(quote! { rpdo_deadline: [#(#deadline),*] });
-            defaults.push(quote! { rpdo_mapping_count: [#(#map_counts),*] });
-            defaults.push(quote! { rpdo_mappings: [#(#map_arrays),*] });
-        }
-        defaults
-    } else {
-        Vec::new()
-    };
-
-    // ---- Generate metadata table for user entries ----
     let meta_name = format_ident!("{}_META", to_screaming_snake(&name.to_string()));
-
     let mut all_meta_entries: Vec<TokenStream> = flat
         .iter()
         .map(|e| {
@@ -752,366 +1143,8 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             }
         })
         .collect();
+    all_meta_entries.extend(array_meta_entries);
 
-    // ---- Generate PDO metadata + read/write arms ----
-    let mut pdo_read_arms: Vec<TokenStream> = Vec::new();
-    let mut pdo_write_arms: Vec<TokenStream> = Vec::new();
-    let mut pdo_sub_counts: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
-
-    // Helper: generate metadata, read/write for one TPDO communication parameter record
-    for (i, pdo) in tpdo_defs.iter().enumerate() {
-        let comm_idx = 0x1800u16 + (pdo.number - 1) as u16;
-        let map_idx = 0x1A00u16 + (pdo.number - 1) as u16;
-        let n = i; // array index
-
-        // Comm params: sub0=highest_subindex(ro), sub1=cob_id(rw), sub2=tt(rw), sub3=inhibit(rw), sub5=event_timer(rw)
-        pdo_sub_counts.insert(comm_idx, 5);
-
-        // sub 0: highest subindex = 5
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 0, "U8", "Ro", "highest_subindex"));
-        pdo_read_arms.push(quote! { (#comm_idx, 0) => { buf[0] = 5; Ok(1) } });
-        pdo_write_arms.push(quote! { (#comm_idx, 0) => Err(canopen_core::od::OdError::ReadOnly), });
-
-        // sub 1: cob_id (u32)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 1, "U32", "Rw", "cob_id"));
-        pdo_read_arms.push(quote! {
-            (#comm_idx, 1) => {
-                let bytes = self.tpdo_cob_id[#n].to_le_bytes();
-                buf[..4].copy_from_slice(&bytes);
-                Ok(4)
-            }
-        });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 1) => {
-                if data.len() != 4 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(&data[..4]);
-                self.tpdo_cob_id[#n] = u32::from_le_bytes(arr);
-                Ok(())
-            }
-        });
-
-        // sub 2: transmission_type (u8)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 2, "U8", "Rw", "transmission_type"));
-        pdo_read_arms
-            .push(quote! { (#comm_idx, 2) => { buf[0] = self.tpdo_transmission_type[#n]; Ok(1) } });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 2) => {
-                if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                // 241..=251 are reserved; 252/253 (RTR) are not implemented.
-                if (241..=253).contains(&data[0]) {
-                    return Err(canopen_core::od::OdError::ValueRange);
-                }
-                self.tpdo_transmission_type[#n] = data[0];
-                Ok(())
-            }
-        });
-
-        // sub 3: inhibit_time (u16)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 3, "U16", "Rw", "inhibit_time"));
-        pdo_read_arms.push(quote! {
-            (#comm_idx, 3) => {
-                let bytes = self.tpdo_inhibit_time[#n].to_le_bytes();
-                buf[..2].copy_from_slice(&bytes);
-                Ok(2)
-            }
-        });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 3) => {
-                if data.len() != 2 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                let mut arr = [0u8; 2];
-                arr.copy_from_slice(&data[..2]);
-                self.tpdo_inhibit_time[#n] = u16::from_le_bytes(arr);
-                Ok(())
-            }
-        });
-
-        // sub 5: event_timer (u16) — sub 4 is reserved
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 5, "U16", "Rw", "event_timer"));
-        pdo_read_arms.push(quote! {
-            (#comm_idx, 5) => {
-                let bytes = self.tpdo_event_timer[#n].to_le_bytes();
-                buf[..2].copy_from_slice(&bytes);
-                Ok(2)
-            }
-        });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 5) => {
-                if data.len() != 2 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                let mut arr = [0u8; 2];
-                arr.copy_from_slice(&data[..2]);
-                self.tpdo_event_timer[#n] = u16::from_le_bytes(arr);
-                Ok(())
-            }
-        });
-
-        // Mapping params. Mutable (CiA 301 dynamic mapping): sub0=count(rw),
-        // sub1..64=mapping(rw, guarded by count==0 — the unlock protocol).
-        // Immutable (default): whole record is const, SDO writes rejected.
-        let mutable = pdo.mapping == MappingKind::Mutable;
-        let map_access = if mutable { "Rw" } else { "Const" };
-        let max_map_sub = if mutable {
-            PDO_MAX_MAPPINGS as u8
-        } else {
-            tpdo_resolved[i].len() as u8
-        };
-        pdo_sub_counts.insert(map_idx, max_map_sub);
-
-        // sub 0: mapping count
-        all_meta_entries.push(gen_pdo_meta(map_idx, 0, "U8", map_access, "mapping_count"));
-        pdo_read_arms
-            .push(quote! { (#map_idx, 0) => { buf[0] = self.tpdo_mapping_count[#n]; Ok(1) } });
-        pdo_write_arms.push(if mutable {
-            quote! {
-                (#map_idx, 0) => {
-                    if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                    if data[0] as usize > canopen_core::pdo::PDO_MAX_MAPPINGS {
-                        return Err(canopen_core::od::OdError::ValueRange);
-                    }
-                    let mut total_bits = 0usize;
-                    let mut j = 0usize;
-                    while j < data[0] as usize {
-                        canopen_core::pdo::engine::validate_mapping_target(self, self.tpdo_mappings[#n][j], false)?;
-                        total_bits += (self.tpdo_mappings[#n][j] & 0xFF) as usize;
-                        j += 1;
-                    }
-                    if total_bits > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                        return Err(canopen_core::od::OdError::Abort(
-                            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
-                        ));
-                    }
-                    self.tpdo_mapping_count[#n] = data[0];
-                    Ok(())
-                }
-            }
-        } else {
-            quote! { (#map_idx, 0) => Err(canopen_core::od::OdError::ReadOnly), }
-        });
-
-        // Immutable mappings only expose the active entries. Mutable mappings
-        // expose the full runtime remapping capacity.
-        for sub in 1u8..=max_map_sub {
-            let arr_idx = (sub - 1) as usize;
-            all_meta_entries.push(gen_pdo_meta(
-                map_idx,
-                sub,
-                "U32",
-                map_access,
-                "mapping_entry",
-            ));
-            pdo_read_arms.push(quote! {
-                (#map_idx, #sub) => {
-                    let bytes = self.tpdo_mappings[#n][#arr_idx].to_le_bytes();
-                    buf[..4].copy_from_slice(&bytes);
-                    Ok(4)
-                }
-            });
-            pdo_write_arms.push(if mutable {
-                quote! {
-                    (#map_idx, #sub) => {
-                        if self.tpdo_mapping_count[#n] != 0 {
-                            return Err(canopen_core::od::OdError::ReadOnly);
-                        }
-                        if data.len() != 4 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                        let mut arr = [0u8; 4];
-                        arr.copy_from_slice(&data[..4]);
-                        let mapping = u32::from_le_bytes(arr);
-                        if (mapping & 0xFF) as usize > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                            return Err(canopen_core::od::OdError::ValueRange);
-                        }
-                        self.tpdo_mappings[#n][#arr_idx] = mapping;
-                        Ok(())
-                    }
-                }
-            } else {
-                quote! { (#map_idx, #sub) => Err(canopen_core::od::OdError::ReadOnly), }
-            });
-        }
-    }
-
-    // RPDO: no inhibit_time (sub 3 unused per CiA 301); sub 5 is the event
-    // timer acting as reception deadline monitoring.
-    for (i, pdo) in rpdo_defs.iter().enumerate() {
-        let comm_idx = 0x1400u16 + (pdo.number - 1) as u16;
-        let map_idx = 0x1600u16 + (pdo.number - 1) as u16;
-        let n = i;
-
-        pdo_sub_counts.insert(comm_idx, 5);
-
-        // sub 0: highest subindex = 5 (subs 3/4 absent, like sub 4 on TPDOs)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 0, "U8", "Ro", "highest_subindex"));
-        pdo_read_arms.push(quote! { (#comm_idx, 0) => { buf[0] = 5; Ok(1) } });
-        pdo_write_arms.push(quote! { (#comm_idx, 0) => Err(canopen_core::od::OdError::ReadOnly), });
-
-        // sub 1: cob_id (u32)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 1, "U32", "Rw", "cob_id"));
-        pdo_read_arms.push(quote! {
-            (#comm_idx, 1) => {
-                let bytes = self.rpdo_cob_id[#n].to_le_bytes();
-                buf[..4].copy_from_slice(&bytes);
-                Ok(4)
-            }
-        });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 1) => {
-                if data.len() != 4 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(&data[..4]);
-                self.rpdo_cob_id[#n] = u32::from_le_bytes(arr);
-                Ok(())
-            }
-        });
-
-        // sub 2: transmission_type (u8)
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 2, "U8", "Rw", "transmission_type"));
-        pdo_read_arms
-            .push(quote! { (#comm_idx, 2) => { buf[0] = self.rpdo_transmission_type[#n]; Ok(1) } });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 2) => {
-                if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                // 241..=251 are reserved; 252/253 (RTR) are not implemented.
-                if (241..=253).contains(&data[0]) {
-                    return Err(canopen_core::od::OdError::ValueRange);
-                }
-                self.rpdo_transmission_type[#n] = data[0];
-                Ok(())
-            }
-        });
-
-        // sub 5: event timer (u16) = reception deadline monitoring, ms
-        all_meta_entries.push(gen_pdo_meta(comm_idx, 5, "U16", "Rw", "deadline"));
-        pdo_read_arms.push(quote! {
-            (#comm_idx, 5) => {
-                let bytes = self.rpdo_deadline[#n].to_le_bytes();
-                buf[..2].copy_from_slice(&bytes);
-                Ok(2)
-            }
-        });
-        pdo_write_arms.push(quote! {
-            (#comm_idx, 5) => {
-                if data.len() != 2 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                let mut arr = [0u8; 2];
-                arr.copy_from_slice(&data[..2]);
-                self.rpdo_deadline[#n] = u16::from_le_bytes(arr);
-                Ok(())
-            }
-        });
-
-        // Mapping params — same mutable/immutable split as TPDOs above.
-        let mutable = pdo.mapping == MappingKind::Mutable;
-        let map_access = if mutable { "Rw" } else { "Const" };
-        let max_map_sub = if mutable {
-            PDO_MAX_MAPPINGS as u8
-        } else {
-            rpdo_resolved[i].len() as u8
-        };
-        pdo_sub_counts.insert(map_idx, max_map_sub);
-
-        all_meta_entries.push(gen_pdo_meta(map_idx, 0, "U8", map_access, "mapping_count"));
-        pdo_read_arms
-            .push(quote! { (#map_idx, 0) => { buf[0] = self.rpdo_mapping_count[#n]; Ok(1) } });
-        pdo_write_arms.push(if mutable {
-            quote! {
-                (#map_idx, 0) => {
-                    if data.len() != 1 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                    if data[0] as usize > canopen_core::pdo::PDO_MAX_MAPPINGS {
-                        return Err(canopen_core::od::OdError::ValueRange);
-                    }
-                    let mut total_bits = 0usize;
-                    let mut j = 0usize;
-                    while j < data[0] as usize {
-                        canopen_core::pdo::engine::validate_mapping_target(self, self.rpdo_mappings[#n][j], true)?;
-                        total_bits += (self.rpdo_mappings[#n][j] & 0xFF) as usize;
-                        j += 1;
-                    }
-                    if total_bits > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                        return Err(canopen_core::od::OdError::Abort(
-                            canopen_core::sdo::AbortCode::PdoLengthExceeded.into()
-                        ));
-                    }
-                    self.rpdo_mapping_count[#n] = data[0];
-                    Ok(())
-                }
-            }
-        } else {
-            quote! { (#map_idx, 0) => Err(canopen_core::od::OdError::ReadOnly), }
-        });
-
-        for sub in 1u8..=max_map_sub {
-            let arr_idx = (sub - 1) as usize;
-            all_meta_entries.push(gen_pdo_meta(
-                map_idx,
-                sub,
-                "U32",
-                map_access,
-                "mapping_entry",
-            ));
-            pdo_read_arms.push(quote! {
-                (#map_idx, #sub) => {
-                    let bytes = self.rpdo_mappings[#n][#arr_idx].to_le_bytes();
-                    buf[..4].copy_from_slice(&bytes);
-                    Ok(4)
-                }
-            });
-            pdo_write_arms.push(if mutable {
-                quote! {
-                    (#map_idx, #sub) => {
-                        if self.rpdo_mapping_count[#n] != 0 {
-                            return Err(canopen_core::od::OdError::ReadOnly);
-                        }
-                        if data.len() != 4 { return Err(canopen_core::od::OdError::DataTypeMismatch); }
-                        let mut arr = [0u8; 4];
-                        arr.copy_from_slice(&data[..4]);
-                        let mapping = u32::from_le_bytes(arr);
-                        if (mapping & 0xFF) as usize > canopen_core::pdo::PDO_MAX_PAYLOAD_BITS {
-                            return Err(canopen_core::od::OdError::ValueRange);
-                        }
-                        self.rpdo_mappings[#n][#arr_idx] = mapping;
-                        Ok(())
-                    }
-                }
-            } else {
-                quote! { (#map_idx, #sub) => Err(canopen_core::od::OdError::ReadOnly), }
-            });
-        }
-    }
-
-    // ---- Additional SDO server records (0x1201+) read/write/meta ----
-    // Record layout (CiA 301 0x1200+): sub0 highest-sub = 2, sub1 COB-ID
-    // client→server, sub2 COB-ID server→client. All read-only (const, never
-    // remappable at runtime — see `_Tasks/additional-sdo-servers.md`). Stored
-    // COB-IDs are mirrored in by `store_sdo_server_cob_ids` so node-relative
-    // values read back resolved.
-    for (i, s) in sdo_servers.iter().enumerate() {
-        let idx = 0x1200u16 + (s.number - 1);
-        pdo_sub_counts.insert(idx, 2);
-
-        all_meta_entries.push(gen_pdo_meta(idx, 0, "U8", "Ro", "highest_subindex"));
-        pdo_read_arms.push(quote! { (#idx, 0) => { buf[0] = 2; Ok(1) } });
-        pdo_write_arms.push(quote! { (#idx, 0) => Err(canopen_core::od::OdError::ReadOnly), });
-
-        all_meta_entries.push(gen_pdo_meta(idx, 1, "U32", "Ro", "cob_id_client_to_server"));
-        pdo_read_arms.push(quote! {
-            (#idx, 1) => {
-                let bytes = self.sdo_server_cob_rx[#i].to_le_bytes();
-                buf[..4].copy_from_slice(&bytes);
-                Ok(4)
-            }
-        });
-        pdo_write_arms.push(quote! { (#idx, 1) => Err(canopen_core::od::OdError::ReadOnly), });
-
-        all_meta_entries.push(gen_pdo_meta(idx, 2, "U32", "Ro", "cob_id_server_to_client"));
-        pdo_read_arms.push(quote! {
-            (#idx, 2) => {
-                let bytes = self.sdo_server_cob_tx[#i].to_le_bytes();
-                buf[..4].copy_from_slice(&bytes);
-                Ok(4)
-            }
-        });
-        pdo_write_arms.push(quote! { (#idx, 2) => Err(canopen_core::od::OdError::ReadOnly), });
-    }
-
-    // ---- Generate user-entry read/write arms ----
     let read_arms: Vec<TokenStream> = flat
         .iter()
         .map(|e| {
@@ -1179,75 +1212,64 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         })
         .collect();
 
-    let write_arms: Vec<TokenStream> = flat
-        .iter()
-        .map(|e| {
-            let index = e.index;
-            let subindex = e.subindex;
-            let fname = &e.field_name;
-            let ty = rust_repr_type(&e.var.type_name);
-            let ty_str = e.var.type_name.to_string();
+    let mut write_arms: Vec<TokenStream> = Vec::new();
+    let mut write_local_arms: Vec<TokenStream> = Vec::new();
+    for e in &flat {
+        let index = e.index;
+        let subindex = e.subindex;
+        let fname = &e.field_name;
+        let ty = rust_repr_type(&e.var.type_name);
+        let ty_str = e.var.type_name.to_string();
 
-            if matches!(e.var.access, AccessKind::Ro | AccessKind::Const) {
-                return quote! {
-                    (#index, #subindex) => Err(canopen_core::od::OdError::ReadOnly),
-                };
-            }
-
-            if is_variable_length_type(&ty_str) {
-                if use_alloc {
-                    if ty_str == "visible_string" {
-                        return quote! {
-                            (#index, #subindex) => {
-                                let s = core::str::from_utf8(data)
-                                    .map_err(|_| canopen_core::od::OdError::DataTypeMismatch)?;
-                                self.#fname.clear();
-                                self.#fname.push_str(s);
-                                Ok(())
-                            }
-                        };
-                    } else {
-                        return quote! {
-                            (#index, #subindex) => {
-                                self.#fname.clear();
-                                self.#fname.extend_from_slice(data);
-                                Ok(())
-                            }
-                        };
+        let body = if is_variable_length_type(&ty_str) {
+            if use_alloc {
+                if ty_str == "visible_string" {
+                    quote! {
+                        (#index, #subindex) => {
+                            let s = core::str::from_utf8(data)
+                                .map_err(|_| canopen_core::od::OdError::DataTypeMismatch)?;
+                            self.#fname.clear();
+                            self.#fname.push_str(s);
+                            Ok(())
+                        }
                     }
                 } else {
-                    if ty_str == "visible_string" {
-                        return quote! {
-                            (#index, #subindex) => {
-                                let s = core::str::from_utf8(data)
-                                    .map_err(|_| canopen_core::od::OdError::DataTypeMismatch)?;
-                                // Check before clearing: a rejected write must keep the old value.
-                                if s.len() > self.#fname.capacity() {
-                                    return Err(canopen_core::od::OdError::ValueTooLong);
-                                }
-                                self.#fname.clear();
-                                self.#fname.push_str(s)
-                                    .map_err(|_| canopen_core::od::OdError::ValueTooLong)?;
-                                Ok(())
-                            }
-                        };
-                    } else {
-                        return quote! {
-                            (#index, #subindex) => {
-                                // Check before clearing: a rejected write must keep the old value.
-                                if data.len() > self.#fname.capacity() {
-                                    return Err(canopen_core::od::OdError::ValueTooLong);
-                                }
-                                self.#fname.clear();
-                                self.#fname.extend_from_slice(data)
-                                    .map_err(|_| canopen_core::od::OdError::ValueTooLong)?;
-                                Ok(())
-                            }
-                        };
+                    quote! {
+                        (#index, #subindex) => {
+                            self.#fname.clear();
+                            self.#fname.extend_from_slice(data);
+                            Ok(())
+                        }
+                    }
+                }
+            } else if ty_str == "visible_string" {
+                quote! {
+                    (#index, #subindex) => {
+                        let s = core::str::from_utf8(data)
+                            .map_err(|_| canopen_core::od::OdError::DataTypeMismatch)?;
+                        if s.len() > self.#fname.capacity() {
+                            return Err(canopen_core::od::OdError::ValueTooLong);
+                        }
+                        self.#fname.clear();
+                        self.#fname.push_str(s)
+                            .map_err(|_| canopen_core::od::OdError::ValueTooLong)?;
+                        Ok(())
+                    }
+                }
+            } else {
+                quote! {
+                    (#index, #subindex) => {
+                        if data.len() > self.#fname.capacity() {
+                            return Err(canopen_core::od::OdError::ValueTooLong);
+                        }
+                        self.#fname.clear();
+                        self.#fname.extend_from_slice(data)
+                            .map_err(|_| canopen_core::od::OdError::ValueTooLong)?;
+                        Ok(())
                     }
                 }
             }
-
+        } else {
             let size = type_size(&ty_str).expect("unsupported type");
             if ty_str == "bool" {
                 quote! {
@@ -1266,7 +1288,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                     }
                 }
             } else if size == 3 {
-                // i24/u24: 3 wire bytes into a 4-byte Rust repr, sign/zero-extended.
                 let ext = if ty_str == "i24" {
                     quote! { if (data[2] & 0x80) != 0 { 0xFF } else { 0x00 } }
                 } else {
@@ -1291,10 +1312,19 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                     }
                 }
             }
-        })
-        .collect();
+        };
 
-    // ---- Generate sub_count ----
+        write_local_arms.push(body.clone());
+        if matches!(e.var.access, AccessKind::Ro | AccessKind::Const) {
+            write_arms.push(quote! {
+                (#index, #subindex) => Err(canopen_core::od::OdError::ReadOnly),
+            });
+        } else {
+            write_arms.push(body);
+        }
+    }
+
+    // ---- Generate sub_count for application entries ----
     let mut sub_counts: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
     for e in &flat {
         let counter = sub_counts.entry(e.index).or_insert(0);
@@ -1302,11 +1332,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             *counter = e.subindex;
         }
     }
-    // Merge PDO sub counts
-    for (idx, max_sub) in &pdo_sub_counts {
-        sub_counts.insert(*idx, *max_sub);
-    }
-    // Merge array sub counts
     for a in &arrays {
         sub_counts.insert(a.index, a.def.count as u8);
     }
@@ -1317,8 +1342,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         })
         .collect();
 
-    // ---- Generate optional validate_write override ----
-    let validate_write_impl = if let Some(fn_name) = &od.validate_write_fn {
+    let validate_write_impl = if let Some(ref fn_name) = od.validate_write_fn {
         quote! {
             fn validate_write(&self, index: u16, subindex: u8, data: &[u8]) -> Result<(), canopen_core::od::OdError> {
                 self.#fn_name(index, subindex, data)
@@ -1328,199 +1352,19 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         quote! {}
     };
 
-    // ---- Generate PDO config helper methods ----
-    let pdo_helper_methods = if has_pdos {
-        let tc = tpdo_count;
-        let rc = rpdo_count;
-
-        // Generate tpdo_configs() method body
-        let tpdo_config_items: Vec<TokenStream> = tpdo_defs.iter().enumerate().map(|(i, pdo)| {
-            let n = pdo.number;
-            // Node-relative defaults store only the communication flags
-            // until Node::new writes the resolved COB-ID back to the OD.
-            let (unresolved_raw, default_cob) = match pdo.cob_id {
-                Some(CobIdSpec::NodeRelative(base)) => {
-                    let flags = base & 0xC000_0000;
-                    let base = (base & 0x7ff) as u16;
-                    (flags, quote! {{
-                        let id = #base + u16::from(node_id.raw());
-                        assert!(id <= 0x7ff, "node-relative PDO COB-ID exceeds the standard CAN range");
-                        id
-                    }})
-                }
-                _ if n <= 4 => {
-                    let base: u16 = 0x180 + (n - 1) * 0x100;
-                    (0, quote! { #base + node_id.raw() as u16 })
-                }
-                _ => (0, quote! { 0u16 }),
-            };
-            quote! {
-                {
-                    let raw = self.tpdo_cob_id[#i];
-                    let cob_id = if raw == #unresolved_raw {
-                        #default_cob
-                    } else {
-                        (raw & 0x7FF) as u16
-                    };
-                    let enabled = (raw & 0x8000_0000) == 0 && cob_id != 0;
-
-                    let mut mappings = canopen_core::pdo::heapless_vec_new();
-                    let count = self.tpdo_mapping_count[#i] as usize;
-                    let mut j = 0;
-                    while j < count && j < canopen_core::pdo::PDO_MAX_MAPPINGS {
-                        let _ = canopen_core::pdo::heapless_vec_push(&mut mappings,
-                            canopen_core::pdo::PdoMapping::from_mapping_value(self.tpdo_mappings[#i][j]));
-                        j += 1;
-                    }
-
-                    canopen_core::pdo::TpdoConfig {
-                        od_number: #n,
-                        cob_id,
-                        transmission_type: self.tpdo_transmission_type[#i],
-                        inhibit_time_100us: self.tpdo_inhibit_time[#i],
-                        event_timer_ms: self.tpdo_event_timer[#i],
-                        mappings,
-                        enabled,
-                    }
-                }
-            }
-        }).collect();
-
-        let rpdo_config_items: Vec<TokenStream> = rpdo_defs.iter().enumerate().map(|(i, pdo)| {
-            let n = pdo.number;
-            let (unresolved_raw, default_cob) = match pdo.cob_id {
-                Some(CobIdSpec::NodeRelative(base)) => {
-                    let flags = base & 0xC000_0000;
-                    let base = (base & 0x7ff) as u16;
-                    (flags, quote! {{
-                        let id = #base + u16::from(node_id.raw());
-                        assert!(id <= 0x7ff, "node-relative PDO COB-ID exceeds the standard CAN range");
-                        id
-                    }})
-                }
-                _ if n <= 4 => {
-                    let base: u16 = 0x200 + (n - 1) * 0x100;
-                    (0, quote! { #base + node_id.raw() as u16 })
-                }
-                _ => (0, quote! { 0u16 }),
-            };
-            quote! {
-                {
-                    let raw = self.rpdo_cob_id[#i];
-                    let cob_id = if raw == #unresolved_raw {
-                        #default_cob
-                    } else {
-                        (raw & 0x7FF) as u16
-                    };
-                    let enabled = (raw & 0x8000_0000) == 0 && cob_id != 0;
-
-                    let mut mappings = canopen_core::pdo::heapless_vec_new();
-                    let count = self.rpdo_mapping_count[#i] as usize;
-                    let mut j = 0;
-                    while j < count && j < canopen_core::pdo::PDO_MAX_MAPPINGS {
-                        let _ = canopen_core::pdo::heapless_vec_push(&mut mappings,
-                            canopen_core::pdo::PdoMapping::from_mapping_value(self.rpdo_mappings[#i][j]));
-                        j += 1;
-                    }
-
-                    canopen_core::pdo::RpdoConfig {
-                        od_number: #n,
-                        cob_id,
-                        transmission_type: self.rpdo_transmission_type[#i],
-                        deadline_ms: self.rpdo_deadline[#i],
-                        mappings,
-                        enabled,
-                    }
-                }
-            }
-        }).collect();
-
-        quote! {
-            pub const TPDO_COUNT: usize = #tc;
-            pub const RPDO_COUNT: usize = #rc;
-
-            /// Build TPDO configs from current OD values.
-            /// COB-IDs of 0 are resolved to predefined defaults using `node_id`.
-            pub fn tpdo_configs(&self, node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::TpdoConfig; #tc] {
-                [#(#tpdo_config_items),*]
-            }
-
-            /// Build RPDO configs from current OD values.
-            pub fn rpdo_configs(&self, node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::RpdoConfig; #rc] {
-                [#(#rpdo_config_items),*]
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    // Add array metadata entries
-    all_meta_entries.extend(array_meta_entries);
-
-    // ---- Generate 0x1021 (Store EDS) and 0x1022 (Store Format) ----
-    // These auto-entries expose the compressed EDS content via SDO for device self-description.
-    let eds_compressed_len = eds_compressed.len() as u16;
-    let eds_compressed_bytes = &eds_compressed;
-    all_meta_entries.push(quote! {
-        canopen_core::od::OdEntryMeta {
-            index: 0x1021, subindex: 0,
-            data_type: canopen_core::datatypes::DataType::Domain,
-            access: canopen_core::od::AccessType::Ro,
-            pdo_mappable: false,
-            name: "store_eds",
-            max_size: Some(#eds_compressed_len),
-        }
-    });
-    all_meta_entries.push(quote! {
-        canopen_core::od::OdEntryMeta {
-            index: 0x1022, subindex: 0,
-            data_type: canopen_core::datatypes::DataType::U8,
-            access: canopen_core::od::AccessType::Ro,
-            pdo_mappable: false,
-            name: "store_format",
-            max_size: None,
-        }
-    });
-    pdo_read_arms.push(quote! {
-        (0x1021, 0) => {
-            let data = Self::EDS_COMPRESSED;
-            let len = data.len();
-            if buf.len() < len { return Err(canopen_core::od::OdError::ValueTooLong); }
-            buf[..len].copy_from_slice(data);
-            Ok(len)
-        }
-    });
-    pdo_read_arms.push(quote! {
-        (0x1022, 0) => {
-            buf[0] = canopen_core::od::STORE_FORMAT_DEFLATE;
-            Ok(1)
-        }
-    });
-    pdo_write_arms.push(quote! {
-        (0x1021, 0) => Err(canopen_core::od::OdError::ReadOnly),
-    });
-    pdo_write_arms.push(quote! {
-        (0x1022, 0) => Err(canopen_core::od::OdError::ReadOnly),
-    });
-
-    // ---- Generate OD address constants ----
-    // One `pub const FIELD: (u16, u8)` per entry, so application code can
-    // refer to OD addresses by name instead of magic numbers.
+    // ---- Generate OD address constants (for both app and stack entries) ----
     let mut addr_consts: Vec<TokenStream> = Vec::new();
-    for e in &flat {
+    for e in &all_flat {
         let const_name = format_ident!("{}", to_screaming_snake(&e.field_name.to_string()));
         let index = e.index;
         let sub = e.subindex;
-        let doc = format!(
-            "OD address of `{}` (0x{:04X}:{}).",
-            e.field_name, index, sub
-        );
+        let doc = format!("OD address of `{}` (0x{:04X}:{}).", e.field_name, index, sub);
         addr_consts.push(quote! {
             #[doc = #doc]
             pub const #const_name: (u16, u8) = (#index, #sub);
         });
     }
-    for a in &arrays {
+    for a in collect_arrays(&od.entries) {
         let const_name = format_ident!("{}_INDEX", to_screaming_snake(&a.field_name.to_string()));
         let index = a.index;
         let count = a.def.count;
@@ -1534,9 +1378,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         });
     }
 
-    // ---- Generate typed change enum + OdChanges impl ----
-    // One variant per writable entry: the protocol stack can only ever modify
-    // rw/wo entries (SDO download, RPDO), so events map onto these variants.
+    // ---- Generate typed change enum + OdChanges impl (writable application entries only) ----
     let change_name = format_ident!("{}Change", name);
     let mut change_variants: Vec<TokenStream> = Vec::new();
     let mut decode_arms: Vec<TokenStream> = Vec::new();
@@ -1550,7 +1392,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         let sub = e.subindex;
         let ty_str = e.var.type_name.to_string();
         if is_variable_length_type(&ty_str) {
-            // Value not carried: read `od().field` if needed.
             let doc = format!("`{}` (0x{:04X}:{}) was written.", fname, index, sub);
             change_variants.push(quote! { #[doc = #doc] #variant });
             decode_arms.push(quote! {
@@ -1590,10 +1431,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
 
     let change_doc = format!(
         "Typed OD change, decoded from an `OdEvent` by [`{name}::decode_event`] \
-         (usually via `node.next_change()`). One variant per writable OD entry."
+         (usually via `node.next_change()`). One variant per writable application OD entry."
     );
 
-    // ---- Node type alias + PdoConfigSource impl ----
     let tc = tpdo_count;
     let rc = rpdo_count;
     let node_alias = format_ident!("{}Node", name);
@@ -1602,94 +1442,9 @@ pub fn generate(od: OdDefinition) -> TokenStream {
          ({tc} TPDO, {rc} RPDO, {sdo_count} extra SDO server(s))."
     );
 
-    let pdo_source_impl = if has_pdos {
-        quote! {
-            impl canopen_core::pdo::PdoConfigSource<#tc, #rc> for #name {
-                fn tpdo_configs(&self, node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::TpdoConfig; #tc] {
-                    #name::tpdo_configs(self, node_id)
-                }
-                fn rpdo_configs(&self, node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::RpdoConfig; #rc] {
-                    #name::rpdo_configs(self, node_id)
-                }
-            }
-        }
-    } else {
-        quote! {
-            impl canopen_core::pdo::PdoConfigSource<0, 0> for #name {
-                fn tpdo_configs(&self, _node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::TpdoConfig; 0] {
-                    []
-                }
-                fn rpdo_configs(&self, _node_id: canopen_core::cobid::NodeId) -> [canopen_core::pdo::RpdoConfig; 0] {
-                    []
-                }
-            }
-        }
-    };
-
-    // ---- SDO server helper methods, config source, and OD mirror-back ----
-    let sdo_helper_methods = quote! {
-        /// Number of additional SDO servers (0x1201+); the default server
-        /// (0x1200) is not counted.
-        pub const SDO_COUNT: usize = #sdo_count;
-
-        /// Resolved additional SDO server configs — node-relative COB-IDs
-        /// folded against `node_id`. Empty when no `sdo_server[N]` is declared.
-        pub fn sdo_server_configs(
-            &self,
-            node_id: canopen_core::cobid::NodeId,
-        ) -> [canopen_core::sdo::SdoServerConfig; #sdo_count] {
-            let _ = node_id;
-            [#(#sdo_config_items),*]
-        }
-    };
-    let sdo_source_impl = quote! {
-        impl canopen_core::sdo::SdoServerConfigSource<#sdo_count> for #name {
-            fn sdo_server_configs(
-                &self,
-                node_id: canopen_core::cobid::NodeId,
-            ) -> [canopen_core::sdo::SdoServerConfig; #sdo_count] {
-                #name::sdo_server_configs(self, node_id)
-            }
-        }
-    };
-    // Override the ObjectDictionary mirror-back only when there are extra
-    // servers (the default trait impl is a no-op otherwise).
-    let sdo_store_impl = if sdo_count > 0 {
-        quote! {
-            fn store_sdo_server_cob_ids(&mut self, node_id: canopen_core::cobid::NodeId) {
-                let _ = node_id;
-                #(#sdo_store_items)*
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    // 0x1001 (error register) is owned by the stack's EMCY producer.
-    let error_register_impl = od
-        .entries
-        .iter()
-        .find_map(|entry| match &entry.kind {
-            EntryKind::Var(var) if entry.index == 0x1001 && var.type_name == "u8" => {
-                let field = &entry.name;
-                Some(quote! {
-                    fn store_error_register(&mut self, value: u8) {
-                        self.#field = value;
-                    }
-                })
-            }
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    // ---- Assemble output ----
+    let eds_compressed_bytes = &eds_compressed;
     let meta_len = all_meta_entries.len();
 
-    // The proc macro checks mapping counts and payload budgets against its own
-    // copies of these constants (it cannot see canopen-core's values at
-    // expansion time). Emit a static assertion so the two copies drifting apart
-    // is a compile error in the user's crate rather than silently truncated
-    // mappings at runtime.
     let dsl_max_mappings = crate::dsl::PDO_MAX_MAPPINGS;
     let dsl_max_payload_bits = crate::dsl::PDO_MAX_PAYLOAD_BITS;
     let limit_assertions = quote! {
@@ -1706,12 +1461,14 @@ pub fn generate(od: OdDefinition) -> TokenStream {
     quote! {
         #limit_assertions
 
+        #comm_defaults_const
+
+        #comm_struct_def
+
         #[derive(Clone)]
         #vis struct #name {
             #(#struct_fields,)*
             #(#array_struct_fields,)*
-            #(#pdo_struct_fields,)*
-            #(#sdo_server_struct_fields,)*
         }
 
         static #meta_name: [canopen_core::od::OdEntryMeta; #meta_len] = [
@@ -1725,31 +1482,35 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             /// Deflate-compressed EDS content, served via 0x1021 (Store EDS).
             pub const EDS_COMPRESSED: &'static [u8] = &[#(#eds_compressed_bytes),*];
 
+            /// Number of declared TPDOs.
+            pub const TPDO_COUNT: usize = #tc;
+            /// Number of declared RPDOs.
+            pub const RPDO_COUNT: usize = #rc;
+            /// Number of additional SDO servers (0x1201+); default 0x1200 not counted.
+            pub const SDO_COUNT: usize = #sdo_count;
+            /// Number of declared 0x1016 consumer heartbeat entries.
+            pub const HB_COUNT: usize = #hb_count;
+
             #(#addr_consts)*
 
             pub fn new() -> Self {
                 Self {
                     #(#field_defaults,)*
                     #(#array_field_defaults,)*
-                    #(#pdo_field_defaults,)*
-                    #(#sdo_server_field_defaults,)*
                 }
             }
-
-            #pdo_helper_methods
-
-            #sdo_helper_methods
         }
 
         impl canopen_core::od::ObjectDictionary for #name {
+            type Comm = #comm_name;
+            const COMM_DEFAULTS: canopen_core::comm::CommDefaults = #comm_defaults_name;
+            const EDS_COMPRESSED: Option<&'static [u8]> = Some(Self::EDS_COMPRESSED);
+
             fn lookup(&self, index: u16, subindex: u8) -> Option<&'static canopen_core::od::OdEntryMeta> {
                 #meta_name.iter().find(|e| e.index == index && e.subindex == subindex)
             }
 
             fn read(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, canopen_core::od::OdError> {
-                // Fixed-width arms (including generated communication objects)
-                // must not index a caller's undersized output slice. The common
-                // SDO/PDO read buffers are >=8 bytes and skip this lookup.
                 if buf.len() < 8 {
                     if let Some(meta) = self.lookup(index, subindex) {
                         if meta.access != canopen_core::od::AccessType::Wo
@@ -1762,7 +1523,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 match (index, subindex) {
                     #(#read_arms)*
                     #(#array_read_arms)*
-                    #(#pdo_read_arms)*
                     _ => Err(canopen_core::od::OdError::NotFound),
                 }
             }
@@ -1771,7 +1531,14 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 match (index, subindex) {
                     #(#write_arms)*
                     #(#array_write_arms)*
-                    #(#pdo_write_arms)*
+                    _ => Err(canopen_core::od::OdError::NotFound),
+                }
+            }
+
+            fn write_local(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), canopen_core::od::OdError> {
+                match (index, subindex) {
+                    #(#write_local_arms)*
+                    #(#array_write_local_arms)*
                     _ => Err(canopen_core::od::OdError::NotFound),
                 }
             }
@@ -1784,10 +1551,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             }
 
             #validate_write_impl
-
-            #sdo_store_impl
-
-            #error_register_impl
         }
 
         #[doc = #change_doc]
@@ -1800,8 +1563,6 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             type Change = #change_name;
 
             fn decode_event(&self, event: canopen_core::od::OdEvent) -> Option<#change_name> {
-                // Only actual OD writes decode into changes; marker events
-                // (e.g. RpdoDeadline) address OD entries without writing them.
                 match event.source {
                     canopen_core::od::OdEventSource::Sdo
                     | canopen_core::od::OdEventSource::Rpdo => {}
@@ -1814,28 +1575,8 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             }
         }
 
-        #pdo_source_impl
-
-        #sdo_source_impl
-
         #[doc = #alias_doc]
         #vis type #node_alias = canopen_core::node::Node<#name, #tc, #rc, #sdo_count>;
-    }
-}
-
-fn gen_pdo_meta(index: u16, subindex: u8, dt: &str, access: &str, entry_name: &str) -> TokenStream {
-    let dt_ident = format_ident!("{}", dt);
-    let access_ident = format_ident!("{}", access);
-    quote! {
-        canopen_core::od::OdEntryMeta {
-            index: #index,
-            subindex: #subindex,
-            data_type: canopen_core::datatypes::DataType::#dt_ident,
-            access: canopen_core::od::AccessType::#access_ident,
-            pdo_mappable: false,
-            name: #entry_name,
-            max_size: None,
-        }
     }
 }
 

@@ -162,6 +162,7 @@ mod tests {
     }];
 
     impl ObjectDictionary for NoisyOd {
+        type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             NOISY_META
                 .iter()

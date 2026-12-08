@@ -12,12 +12,15 @@ pub use heapless;
 pub mod bus;
 pub mod can_router;
 pub mod cobid;
+pub mod comm;
+pub(crate) mod composed;
 pub mod datatypes;
 #[cfg(feature = "alloc")]
 pub mod dcf;
 pub mod emcy;
 pub mod events;
 pub mod heartbeat;
+pub mod hooks;
 pub mod lss;
 pub mod nmt;
 pub mod node;
@@ -32,10 +35,16 @@ pub mod transport;
 #[cfg(feature = "std")]
 pub use bus::{OverflowPolicy, SharedCanBus, Subscription, SubscriptionPort, TxQueue};
 pub use cobid::{CobId, NodeId, ParsedCobId};
+pub use comm::{
+    CobIdSource, CommDefaults, CommStorage, ErrorRegisterDefault, FixedCommStorage,
+    IdentityDefault, MappingKindDefault, MappingView, PdoComm, PdoDefault, PdoDir,
+    SdoServerParams, DEFAULT_MUTABLE_PDO_MAPPINGS,
+};
 pub use datatypes::DataType;
 pub use emcy::{build_emcy_frame, error_register, EmcyErrorCode, EmcyMessage, EmcyProducer};
 pub use events::CanOpenEvent;
 pub use heartbeat::{HeartbeatEvent, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer};
+pub use hooks::{LocalWriteError, NodeHooks, ResetCause, ResetCtx, ResetError};
 pub use lss::{LssEvent, LssIdentity, LssMode, LssSlave};
 pub use nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
 #[cfg(feature = "embassy")]
@@ -48,8 +57,8 @@ pub use od::{
     OdEventSource,
 };
 pub use pdo::engine::{
-    sync_cyclic, PdoConfigSource, PdoNumber, TransmissionType, EVENT_DRIVEN,
-    EVENT_DRIVEN_MANUFACTURER, SYNC_ACYCLIC, SYNC_CYCLIC_1,
+    sync_cyclic, PdoNumber, TransmissionType, EVENT_DRIVEN, EVENT_DRIVEN_MANUFACTURER,
+    SYNC_ACYCLIC, SYNC_CYCLIC_1,
 };
 pub use sync::{
     SyncCobId, SyncConsumer, SyncProducer, SYNC_COB_ID_DEFAULT, SYNC_FRAME_29BIT, SYNC_GEN,

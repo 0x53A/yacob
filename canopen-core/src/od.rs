@@ -112,19 +112,41 @@ pub trait OdChanges {
 pub type OdEventSignal =
     embassy_sync::signal::Signal<embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex, ()>;
 
-/// Trait for an object dictionary. Implemented by proc-macro-generated structs.
+/// Trait for an object dictionary. Implemented by proc-macro-generated structs
+/// or hand-written application ODs.
 ///
-/// All read/write operations use byte slices for transport-level generality.
-/// The generated struct provides typed accessor methods for application code.
+/// Holds application objects only; communication objects (`0x1001`, `0x1005`–`0x1007`,
+/// `0x1014`–`0x1019`, `0x1021`–`0x1022`, `0x1200`–`0x127F`, `0x1400`–`0x1BFF`) are
+/// owned by [`Node`](crate::node::Node) and initialized from [`Self::COMM_DEFAULTS`].
 pub trait ObjectDictionary {
+    /// Stack-owned communication storage type (generated per-device struct for macro
+    /// ODs, or [`FixedCommStorage`](crate::comm::FixedCommStorage) for hand-written ODs).
+    type Comm: crate::comm::CommStorage;
+
+    /// Initial communication configuration (in flash). Presence of optional stack objects
+    /// is explicit; omitted objects return `ObjectDoesNotExist` on the wire.
+    const COMM_DEFAULTS: crate::comm::CommDefaults = crate::comm::CommDefaults::EMPTY;
+
+    /// Optional deflate-compressed EDS served at `0x1021` when `COMM_DEFAULTS.has_store_eds`
+    /// is true.
+    const EDS_COMPRESSED: Option<&'static [u8]> = None;
+
     /// Look up entry metadata by index and subindex.
     fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta>;
 
     /// Read a value from the OD into `buf`. Returns the number of bytes written.
     fn read(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError>;
 
-    /// Write a value to the OD from `data`.
+    /// Write a value to the OD from `data` (enforcing wire access types such as `ro`/`const`).
     fn write(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), OdError>;
+
+    /// Local application write to an OD entry, ignoring wire `ro` access (RFC §6.2).
+    ///
+    /// Macro-generated ODs override this so `ro` application objects can be written via
+    /// `Node::write_local` and `ResetCtx::write_local`. Hand-written ODs default to `write`.
+    fn write_local(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), OdError> {
+        self.write(index, subindex, data)
+    }
 
     /// Number of subindices for a given index (sub0 value for arrays/records).
     fn sub_count(&self, index: u16) -> Option<u8>;
@@ -146,23 +168,4 @@ pub trait ObjectDictionary {
     fn validate_write(&self, _index: u16, _subindex: u8, _data: &[u8]) -> Result<(), OdError> {
         Ok(())
     }
-
-    /// Mirror resolved additional-SDO-server COB-IDs into the OD's 0x1201+
-    /// records so SDO reads of sub 1/2 return the real (node-relative-resolved)
-    /// values. Called once by [`crate::node::Node::new`], analogous to the PDO
-    /// COB-ID mirror-back.
-    ///
-    /// The default implementation is a no-op (for ODs without additional SDO
-    /// servers). The `object_dictionary!` macro overrides it when
-    /// `sdo_server[N]` declarations are present.
-    fn store_sdo_server_cob_ids(&mut self, _node_id: crate::cobid::NodeId) {}
-
-    /// Mirror the stack-owned error register into OD 0x1001, which is
-    /// read-only over SDO. Called by [`crate::node::Node`] whenever the EMCY
-    /// producer's register changes.
-    ///
-    /// The default implementation is a no-op (for ODs without 0x1001). The
-    /// `object_dictionary!` macro overrides it when 0x1001 is declared as a
-    /// `u8` variable.
-    fn store_error_register(&mut self, _value: u8) {}
 }

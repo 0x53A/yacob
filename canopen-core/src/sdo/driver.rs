@@ -744,6 +744,7 @@ mod tests {
     ];
 
     impl ObjectDictionary for TestOd {
+        type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             DRIVER_TEST_META
                 .iter()
@@ -974,6 +975,7 @@ mod tests {
     }];
 
     impl ObjectDictionary for ValidatingOd {
+        type Comm = crate::comm::FixedCommStorage<0, 0, 0, 0, 0>;
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             VALIDATING_META
                 .iter()

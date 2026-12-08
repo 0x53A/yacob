@@ -1,18 +1,21 @@
 use crate::cobid::{CobId, NodeId};
+use crate::comm::{CobIdSource, CommStorage, PdoDir};
+use crate::composed::{
+    validate_cob_id_plan, validate_lss_candidate_node_id, ComposedOdMut, ComposedOdRef,
+    ScalarSyncConfig, WriteMode,
+};
 use crate::emcy::EmcyProducer;
 use crate::heartbeat::{
     HeartbeatEvent, HeartbeatEventBuf, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer,
 };
+use crate::hooks::{LocalWriteError, NodeHooks, ResetCause, ResetCtx, ResetError, ResetWriter};
 use crate::lss::{LssIdentity, LssSlave};
 use crate::nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
-use crate::od::ObjectDictionary;
-use crate::od::OdEvent;
+use crate::od::{ObjectDictionary, OdError, OdEvent};
 #[cfg(feature = "embassy")]
 use crate::od::OdEventSignal;
-use crate::pdo::{
-    PdoMapping, PdoNumber, RpdoConfig, RpdoEngine, TpdoConfig, TpdoEngine, PDO_MAX_MAPPINGS,
-};
-use crate::sdo::{ReservedCobIds, SdoCobIds, SdoContext, SdoServer, SdoServerConfig};
+use crate::pdo::{PdoNumber, RpdoEngine, TpdoEngine};
+use crate::sdo::{ReservedCobIds, SdoCobIds, SdoContext, SdoServer};
 use crate::sync::{SyncCobId, SyncConsumer, SyncProducer, SyncWindow};
 use crate::time::Clock;
 use crate::transport::CanFrame;
@@ -28,78 +31,58 @@ pub enum ResetType {
     Communication,
 }
 
-/// Configuration for creating a Node.
+/// Configuration for creating a [`Node`].
 ///
-/// `SDO` is the number of *additional* SDO servers (0x1201+); the default
-/// server (0x1200) is always present and not counted here. It defaults to 0, so
-/// nodes that don't declare extra SDO channels pay no cost.
-pub struct NodeConfig<const TPDO: usize = 4, const RPDO: usize = 4, const SDO: usize = 0> {
+/// Communication objects (PDOs, SDO servers, heartbeat consumers, SYNC, EMCY) are
+/// initialized from `OD::COMM_DEFAULTS` and owned by `Node`. Deployment overrides
+/// belong in [`NodeHooks::on_reset`].
+#[derive(Clone, Copy, Debug)]
+pub struct NodeConfig {
     pub node_id: NodeId,
-    /// Producer heartbeat interval in ms (0 = disabled). Fallback only: if
-    /// the OD declares 0x1017 (Producer heartbeat time), that entry is the
-    /// source of truth — its value wins at init, and SDO writes to it change
-    /// the runtime period.
+    /// Fallback producer heartbeat interval in ms (0 = disabled) used ONLY when
+    /// `OD::COMM_DEFAULTS.hb_producer` is `None` (device does not declare `0x1017`).
+    /// When `0x1017` is declared, its value in `COMM_DEFAULTS` is the single source.
     pub heartbeat_interval_ms: u16,
     /// If true, the node transitions directly to Operational after boot,
     /// without waiting for an NMT Start command from a master.
     pub auto_start: bool,
-    pub tpdo: [TpdoConfig; TPDO],
-    pub rpdo: [RpdoConfig; RPDO],
-    /// Additional SDO servers (0x1201+), resolved COB-IDs. Empty for the common
-    /// single-server node.
-    pub sdo_servers: [SdoServerConfig; SDO],
-    /// LSS identity. [`from_od`](Self::from_od) copies it from 0x1018; set it
-    /// explicitly when the serial number is only known at runtime.
+    /// Single-source identity for both LSS and `0x1018` SDO reads (RFC §6.4).
+    /// [`from_od`](Self::from_od) fills it from `OD::COMM_DEFAULTS.identity`;
+    /// override before [`Node::new`] to provision runtime fields such as a serial number.
     pub identity: LssIdentity,
 }
 
-impl<const TPDO: usize, const RPDO: usize, const SDO: usize> NodeConfig<TPDO, RPDO, SDO> {
-    /// Build a config with PDO and additional-SDO-server settings pulled from
-    /// the OD (declared in the `object_dictionary!` macro) and defaults for the
-    /// rest: heartbeat every 1000 ms, no auto-start. The LSS identity is read
-    /// from 0x1018 sub 1..=4 when the OD declares them (missing subs are 0).
-    ///
-    /// Override the defaults with struct update syntax:
-    /// ```ignore
-    /// let config = NodeConfig {
-    ///     heartbeat_interval_ms: 500,
-    ///     auto_start: true,
-    ///     ..NodeConfig::from_od(&od, node_id)
-    /// };
-    /// ```
-    pub fn from_od(
-        od: &(impl crate::pdo::PdoConfigSource<TPDO, RPDO>
-              + crate::sdo::SdoServerConfigSource<SDO>
-              + ObjectDictionary),
-        node_id: NodeId,
-    ) -> Self {
-        let identity_sub = |sub: u8| {
-            let mut buf = [0u8; 8];
-            match od.read(0x1018, sub, &mut buf) {
-                Ok(4) => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-                _ => 0,
-            }
-        };
+impl NodeConfig {
+    /// Build a config from `OD::COMM_DEFAULTS` and `node_id`.
+    pub fn from_od<OD: ObjectDictionary>(_od: &OD, node_id: NodeId) -> Self {
+        Self::for_od::<OD>(node_id)
+    }
+
+    /// Const-friendly constructor pulling identity and heartbeat defaults from
+    /// `OD::COMM_DEFAULTS`.
+    pub const fn for_od<OD: ObjectDictionary>(node_id: NodeId) -> Self {
         Self {
             node_id,
-            heartbeat_interval_ms: 1000,
+            heartbeat_interval_ms: match OD::COMM_DEFAULTS.hb_producer {
+                Some((ms, _)) => ms,
+                None => 1000,
+            },
             auto_start: false,
-            tpdo: od.tpdo_configs(node_id),
-            rpdo: od.rpdo_configs(node_id),
-            sdo_servers: od.sdo_server_configs(node_id),
-            identity: LssIdentity {
-                vendor_id: identity_sub(1),
-                product_code: identity_sub(2),
-                revision: identity_sub(3),
-                serial: identity_sub(4),
+            identity: match OD::COMM_DEFAULTS.identity {
+                Some(id) => id.identity,
+                None => LssIdentity {
+                    vendor_id: 0,
+                    product_code: 0,
+                    revision: 0,
+                    serial: 0,
+                },
             },
         }
     }
 }
 
-/// A CANopen node. Ties together NMT, SDO server, PDO engines, and heartbeat.
-///
-/// Generic over the object dictionary type, PDO counts, and event queue size.
+/// A CANopen node. Ties together NMT, SDO server, PDO engines, heartbeat, EMCY,
+/// SYNC, LSS, and the stack-owned communication store (`OD::Comm`).
 pub struct Node<
     OD: ObjectDictionary,
     const TPDO: usize = 4,
@@ -109,21 +92,18 @@ pub struct Node<
 > {
     node_id: NodeId,
     od: OD,
+    comm: OD::Comm,
+    sync_cfg: ScalarSyncConfig,
+    fallback_heartbeat_ms: u16,
     nmt: NmtHandler,
     sdo_server: SdoServer,
     sdo_tx: PendingSdoTx,
-    /// Additional SDO servers (0x1201+), each an independent transfer state
-    /// machine. `SDO` is 0 for the common single-server node.
+    /// Additional SDO servers (0x1201+), each an independent transfer state machine.
     extra_sdo: [SdoServer; SDO],
     extra_sdo_pending_tx: [PendingSdoTx; SDO],
-    /// Resolved rx COB-ID (client→server) for each additional SDO server,
-    /// parallel to `extra_sdo`. Dispatch matches incoming frames against these.
-    extra_sdo_rx: [u16; SDO],
-    /// Resolved tx COB-ID (server→client) for each additional SDO server.
-    extra_sdo_tx: [u16; SDO],
     tpdo: TpdoEngine<TPDO>,
     rpdo: RpdoEngine<RPDO>,
-    /// SYNC consumer on the OD 0x1005 COB-ID (0x080 unless relocated).
+    /// SYNC consumer on the configured 0x1005 COB-ID (0x080 unless relocated).
     sync: SyncConsumer,
     /// SYNC producer, active only when 0x1005 bit 30 and 0x1006 say so.
     sync_producer: SyncProducer,
@@ -132,8 +112,7 @@ pub struct Node<
     /// Synchronous TPDOs refused by a full transport, retained only until the
     /// current window closes or the next SYNC supersedes them.
     pending_sync_tpdo: Vec<CanFrame, TPDO>,
-    /// Avoid retrying a refused TPDO twice at the same clock instant (the
-    /// pulse path already made the first attempt).
+    /// Avoid retrying a refused TPDO twice at the same clock instant.
     sync_tpdo_last_attempt_us: Option<u64>,
     heartbeat: HeartbeatProducer,
     hb_monitors: [Option<HeartbeatMonitor>; MAX_HEARTBEAT_MONITORS],
@@ -142,6 +121,8 @@ pub struct Node<
     lss: LssSlave,
     booted: bool,
     auto_start: bool,
+    pending_reset: Option<ResetCause>,
+    config_fault: Option<ResetError>,
     event_queue: Deque<OdEvent, EVT_QUEUE>,
     event_overflow_count: u32,
     reset_event: Option<ResetType>,
@@ -150,37 +131,19 @@ pub struct Node<
 }
 
 /// Maximum number of 0x1016 consumer heartbeat entries a [`Node`] monitors.
-/// OD entries beyond this many subindices are readable/writable via SDO but
-/// not monitored.
 pub const MAX_HEARTBEAT_MONITORS: usize = 8;
 
-/// Size of the typed heartbeat-consumer event queue (drained via
-/// [`Node::next_heartbeat_event`]). On overflow the oldest event is evicted
-/// and [`Node::events_dropped`] is incremented.
+/// Size of the typed heartbeat-consumer event queue.
 const HB_EVENT_QUEUE: usize = 8;
-
-/// Capacity of the reserved-COB-ID list handed to the SDO server so it can
-/// reject a 0x1005 download that would move SYNC onto another service.
-///
-/// Holds EMCY, this node's own heartbeat, LSS request/response, every declared
-/// PDO and every heartbeat consumer — enough for 20 PDOs alongside the full 8
-/// monitors, comfortably past the 4 + 4 of the pre-defined connection set. A
-/// node declaring more than that cannot be fully checked, and the server then
-/// refuses to relocate SYNC at all rather than allow a collision it could not
-/// see (see [`ReservedCobIds::truncated`]).
-const RESERVED_COB_IDS: usize = 32;
 
 /// Selects which SDO server an incoming request is dispatched to.
 #[derive(Clone, Copy)]
 enum SdoServerSel {
-    /// The default server (0x1200, `0x600/0x580 + node_id`).
     Default,
-    /// An additional server (0x1201+); index into `extra_sdo`.
     Extra(usize),
 }
 
-/// One protocol-owned response, not a general outgoing FIFO. The residence
-/// limit also covers expedited responses, which have no active transfer timer.
+/// One protocol-owned response, not a general outgoing FIFO.
 #[derive(Clone, Copy, Default)]
 struct PendingSdoTx {
     frame: Option<(CanFrame, u64)>,
@@ -194,7 +157,6 @@ impl PendingSdoTx {
             .frame
             .is_some_and(|(_, since)| now.wrapping_sub(since) >= crate::sdo::server::SDO_TIMEOUT_US)
         {
-            // Do not replay a stale response, even if the transport recovers now.
             self.frame = None;
             server.abort_transfer();
         } else if let Some(abort) = server.check_timeout(now) {
@@ -226,7 +188,6 @@ impl PendingSdoTx {
         now: u64,
     ) {
         self.try_send(transport);
-        // At most one sub-block per poll; never advance beyond a refused frame.
         for _ in 0..127 {
             if self.frame.is_some() {
                 break;
@@ -240,15 +201,116 @@ impl PendingSdoTx {
     }
 }
 
-/// 0-based offset of a PDO's comm/mapping records from the range base
-/// (0x1400/0x1600/0x1800/0x1A00): explicit CANopen number if set, else the
-/// engine slot.
-#[inline]
-fn pdo_od_offset(od_number: u16, slot: usize) -> u16 {
-    if od_number == 0 {
-        slot as u16
-    } else {
-        od_number - 1
+/// Internal `ResetWriter` implementation used during `apply_reset` so `ResetCtx<'_, OD>`
+/// carries no const generics.
+struct NodeResetWriter<'a, OD: ObjectDictionary, const TPDO: usize, const RPDO: usize> {
+    comm: &'a mut OD::Comm,
+    emcy: &'a mut EmcyProducer,
+    sync_cfg: &'a mut ScalarSyncConfig,
+    sync: &'a mut SyncConsumer,
+    sync_producer: &'a mut SyncProducer,
+    sync_window: &'a mut SyncWindow,
+    hb: &'a mut HeartbeatProducer,
+    hb_monitors: &'a mut [Option<HeartbeatMonitor>; MAX_HEARTBEAT_MONITORS],
+    tpdo: &'a mut TpdoEngine<TPDO>,
+    rpdo: &'a mut RpdoEngine<RPDO>,
+    identity: LssIdentity,
+    node_id: NodeId,
+}
+
+impl<OD: ObjectDictionary, const TPDO: usize, const RPDO: usize> ResetWriter<OD>
+    for NodeResetWriter<'_, OD, TPDO, RPDO>
+{
+    fn write_local(
+        &mut self,
+        od: &mut OD,
+        index: u16,
+        sub: u8,
+        data: &[u8],
+    ) -> Result<(), LocalWriteError> {
+        let mut view = ComposedOdMut {
+            od,
+            comm: self.comm,
+            emcy: self.emcy,
+            sync: self.sync_cfg,
+            hb: self.hb,
+            tpdo: self.tpdo,
+            rpdo: self.rpdo,
+            identity: self.identity,
+            node_id: self.node_id,
+            max_hb_monitors: MAX_HEARTBEAT_MONITORS,
+            mode: WriteMode::ResetReplay,
+            disabled_tpdo_cob: None,
+            sync_dirty: false,
+            hb_dirty: false,
+        };
+        let res = view.write_entry(index, sub, data);
+        let sync_dirty = view.sync_dirty;
+        let hb_dirty = view.hb_dirty;
+        if res.is_ok() {
+            if sync_dirty {
+                apply_sync_scalars(
+                    self.sync_cfg,
+                    self.sync,
+                    self.sync_producer,
+                    self.sync_window,
+                );
+            }
+            if hb_dirty {
+                sync_hb_monitors_from_comm(self.comm.hb_consumers(), self.hb_monitors, false);
+            }
+        }
+        res
+    }
+}
+
+fn apply_sync_scalars(
+    cfg: &ScalarSyncConfig,
+    sync: &mut SyncConsumer,
+    sync_producer: &mut SyncProducer,
+    sync_window: &mut SyncWindow,
+) {
+    let cob_id = cfg.cob_id().unwrap_or(SyncCobId::DEFAULT.cob_id);
+    let produce = cfg.produces();
+    sync.set_cob_id(cob_id);
+    sync.set_counter_overflow(cfg.counter_overflow);
+    sync_window.configure(cfg.window_us as u64);
+    sync_producer.configure(
+        if produce { cob_id } else { 0 },
+        cfg.period_us as u64,
+        cfg.counter_overflow,
+    );
+}
+
+fn sync_hb_monitors_from_comm(
+    consumers: &[u32],
+    hb_monitors: &mut [Option<HeartbeatMonitor>; MAX_HEARTBEAT_MONITORS],
+    preserve_monitor_state: bool,
+) {
+    for (slot, monitor_slot) in hb_monitors.iter_mut().enumerate() {
+        let configured = consumers.get(slot).and_then(|&raw| {
+            let time_ms = (raw & 0xFFFF) as u16;
+            if time_ms == 0 {
+                return None;
+            }
+            NodeId::new(((raw >> 16) & 0xFF) as u8).map(|node| (node, time_ms))
+        });
+        *monitor_slot = match (configured, monitor_slot.take()) {
+            (Some((node, time)), Some(existing))
+                if preserve_monitor_state
+                    && existing.node_id() == node
+                    && existing.timeout_ms() == time =>
+            {
+                Some(existing)
+            }
+            (Some((node, time)), Some(existing))
+                if preserve_monitor_state && existing.node_id() == node =>
+            {
+                Some(HeartbeatMonitor::new(node, time).with_boot_count(existing.boot_count()))
+            }
+            (Some((node, time)), _) => Some(HeartbeatMonitor::new(node, time)),
+            (None, _) => None,
+        };
     }
 }
 
@@ -260,283 +322,202 @@ impl<
     const EVT_QUEUE: usize,
 > Node<OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
-    pub fn new(config: NodeConfig<TPDO, RPDO, SDO>, od: OD) -> Self {
-        let extra_sdo_rx = config.sdo_servers.map(|s| s.cob_rx);
-        let extra_sdo_tx = config.sdo_servers.map(|s| s.cob_tx);
+    pub fn new(config: NodeConfig, od: OD) -> Self {
+        const {
+            assert!(
+                TPDO == <OD::Comm as CommStorage>::TPDO,
+                "Node TPDO const generic must match OD::Comm::TPDO"
+            );
+            assert!(
+                RPDO == <OD::Comm as CommStorage>::RPDO,
+                "Node RPDO const generic must match OD::Comm::RPDO"
+            );
+            assert!(
+                SDO == <OD::Comm as CommStorage>::SDO,
+                "Node SDO const generic must match OD::Comm::SDO"
+            );
+        }
+
+        let d = &OD::COMM_DEFAULTS;
+        let comm = OD::Comm::defaults(d);
+        let sync_cfg = ScalarSyncConfig::from_defaults(d);
+        assert!(
+            crate::sync::is_supported_sync_cob_id(sync_cfg.cob_raw),
+            "OD 0x1005 contains an invalid or unsupported SYNC COB-ID value ({:#010X})",
+            sync_cfg.cob_raw
+        );
+        assert!(
+            crate::sync::is_valid_sync_counter_overflow(sync_cfg.counter_overflow),
+            "OD 0x1019 contains an invalid SYNC counter overflow value ({})",
+            sync_cfg.counter_overflow
+        );
+
+        let hb_ms = match d.hb_producer {
+            Some((ms, _)) => ms,
+            None => config.heartbeat_interval_ms,
+        };
+        let mut emcy = EmcyProducer::new(config.node_id);
+        if let Some((cob, _)) = d.emcy_cob_id {
+            emcy.set_cob_id(cob);
+        }
+        if let Some((inh, _)) = d.emcy_inhibit_100us {
+            emcy.set_inhibit_100us(inh);
+        }
+
+        assert!(
+            validate_cob_id_plan(
+                &comm,
+                &sync_cfg,
+                emcy.cob_id_source(),
+                config.node_id,
+                MAX_HEARTBEAT_MONITORS,
+            ),
+            "initial COB-ID configuration has a collision or invalid ID for node id {}",
+            config.node_id.raw()
+        );
+
         let mut node = Self {
             node_id: config.node_id,
             od,
+            comm,
+            sync_cfg,
+            fallback_heartbeat_ms: config.heartbeat_interval_ms,
             nmt: NmtHandler::new(),
             sdo_server: SdoServer::new(),
             sdo_tx: PendingSdoTx::default(),
             extra_sdo: [const { SdoServer::new() }; SDO],
             extra_sdo_pending_tx: [PendingSdoTx::default(); SDO],
-            extra_sdo_rx,
-            extra_sdo_tx,
-            tpdo: TpdoEngine::new(config.tpdo),
-            rpdo: RpdoEngine::new(config.rpdo),
+            tpdo: TpdoEngine::new(),
+            rpdo: RpdoEngine::new(),
             sync: SyncConsumer::default_cob(),
             sync_producer: SyncProducer::new(),
             sync_window: SyncWindow::new(),
             pending_sync_tpdo: Vec::new(),
             sync_tpdo_last_attempt_us: None,
-            heartbeat: HeartbeatProducer::new(config.node_id, config.heartbeat_interval_ms),
+            heartbeat: HeartbeatProducer::new(config.node_id, hb_ms),
             hb_monitors: [const { None }; MAX_HEARTBEAT_MONITORS],
             hb_event_queue: Deque::new(),
-            emcy: EmcyProducer::new(config.node_id),
+            emcy,
             lss: LssSlave::new(config.identity, config.node_id.raw()),
             booted: false,
             auto_start: config.auto_start,
+            pending_reset: Some(ResetCause::PowerOn),
+            config_fault: None,
             event_queue: Deque::new(),
             event_overflow_count: 0,
             reset_event: None,
             #[cfg(feature = "embassy")]
             event_signal: None,
         };
-        node.write_pdo_cob_ids_to_od();
-        // Mirror resolved additional-SDO-server COB-IDs into the OD (0x1201+)
-        // so SDO reads return real values (node-relative resolved).
-        node.od.store_sdo_server_cob_ids(config.node_id);
-        node.od.store_error_register(node.emcy.error_register());
-        node.sync_heartbeat_from_od(false);
-        // Before the assert below: the SYNC COB-ID it checks against is the
-        // configured one, not necessarily 0x080.
-        node.sync_config_from_od();
-        // A hard invariant, not a debug-only check: colliding COB-IDs make the
-        // dispatcher steal frames from the default server (extras are matched
-        // first) or answer on the wrong COB-ID. The config is fixed at build
-        // time, so a violation is a deterministic programming error — fail fast
-        // in every build rather than silently misroute SDO traffic in release.
-        // SDO-vs-SDO collisions are mostly rejected at compile time by the
-        // macro; this catches the node-id-dependent residue (an absolute COB-ID
-        // landing on the default or another server for this particular node id)
-        // plus everything the macro cannot see at all: PDO COB-IDs and
-        // heartbeat consumers come from the OD and are only known here.
-        assert!(
-            node.sdo_cob_ids_are_unique(),
-            "SDO server COB-IDs collide with another configured \
-             CANopen service or are zero (for node id {})",
-            config.node_id.raw()
+        apply_sync_scalars(
+            &node.sync_cfg,
+            &mut node.sync,
+            &mut node.sync_producer,
+            &mut node.sync_window,
         );
-        // Same class of invariant, same fail-fast reasoning: SYNC is
-        // dispatched before every service below it, so a collision here would
-        // silently mute a PDO, a heartbeat consumer or LSS.
+        sync_hb_monitors_from_comm(node.comm.hb_consumers(), &mut node.hb_monitors, false);
         assert!(
-            node.sync_cob_id_is_unique(),
-            "the SYNC COB-ID (OD 0x1005) collides with another configured \
-             CANopen service on this node (node id {})",
+            crate::composed::validate_static_pdo_mappings(&node.composed_ref()).is_ok(),
+            "initial PDO mapping configuration is invalid for node id {}",
             config.node_id.raw()
         );
         node
     }
 
-    /// Every SDO server rx/tx COB-ID must be distinct from every COB-ID another
-    /// configured service on this node already uses: NMT, SYNC, EMCY, own and
-    /// monitored heartbeats, LSS, and the declared PDOs. Additional SDO server
-    /// IDs must also be non-zero and distinct from the default and each other.
-    /// Enforced by an assert in [`Node::new`] (see there).
-    ///
-    /// This is the static half of the invariant; the runtime half lives in the
-    /// SDO server's download validation (see [`SdoCobIds`]), which stops a
-    /// client from moving a PDO or heartbeat consumer onto an SDO channel after
-    /// boot. Disabled PDOs are checked too — a COB-ID that is merely parked
-    /// today can be enabled by a later write to sub 1.
-    fn sdo_cob_ids_are_unique(&self) -> bool {
-        let def_rx = CobId::sdo_rx(self.node_id).raw();
-        let def_tx = CobId::sdo_tx(self.node_id).raw();
-        let sdo_cobs = SdoCobIds {
-            default_rx: def_rx,
-            default_tx: def_tx,
-            extra_rx: &self.extra_sdo_rx,
-            extra_tx: &self.extra_sdo_tx,
-        };
-        let fixed = [
-            CobId::nmt().raw(),
-            // The configured SYNC COB-ID (0x080 by default); 0 when the OD
-            // describes no usable SYNC object, which claims nothing because
-            // the rx/tx != 0 check above already ran.
-            self.sync.cob_id().unwrap_or(0),
-            CobId::emergency(self.node_id).raw(),
-            def_rx,
-            def_tx,
-            CobId::heartbeat(self.node_id).raw(),
-            crate::lss::LSS_REQUEST_COB,
-            crate::lss::LSS_RESPONSE_COB,
-        ];
-        for i in 0..SDO {
-            let (rx, tx) = (self.extra_sdo_rx[i], self.extra_sdo_tx[i]);
-            if rx == 0 || tx == 0 || rx == tx {
-                return false;
-            }
-            if fixed.contains(&rx) || fixed.contains(&tx) {
-                return false;
-            }
-            for j in (i + 1)..SDO {
-                let (orx, otx) = (self.extra_sdo_rx[j], self.extra_sdo_tx[j]);
-                if rx == orx || rx == otx || tx == orx || tx == otx {
-                    return false;
-                }
-            }
+    fn composed_ref(&self) -> ComposedOdRef<'_, OD> {
+        ComposedOdRef {
+            od: &self.od,
+            comm: &self.comm,
+            emcy: &self.emcy,
+            sync: &self.sync_cfg,
+            hb: &self.heartbeat,
+            identity: self.lss.identity(),
+            node_id: self.node_id,
         }
-        for slot in 0..TPDO {
-            if let Some(config) = self.tpdo.config_slot(slot) {
-                if sdo_cobs.claims(config.cob_id) {
-                    return false;
-                }
-            }
-        }
-        for slot in 0..RPDO {
-            if let Some(config) = self.rpdo.config_slot(slot) {
-                if sdo_cobs.claims(config.cob_id) {
-                    return false;
-                }
-            }
-        }
-        for monitor in self.hb_monitors.iter().flatten() {
-            if sdo_cobs.claims(CobId::heartbeat(monitor.node_id()).raw()) {
-                return false;
-            }
-        }
-        true
     }
 
-    /// COB-IDs this node's non-SDO services occupy, for the SYNC relocation
-    /// guard. Parked (disabled) PDOs are included: a COB-ID that is merely
-    /// unused today can be enabled later without being rewritten.
+    /// Persistent configuration fault from the most recent failed reset (`on_reset`
+    /// returned `Err` or the post-reset COB-ID plan collided), RFC §10.4.
     ///
-    /// The bool is false when the list overflowed [`RESERVED_COB_IDS`] and the
-    /// remaining COB-IDs are therefore unknown.
-    fn reserved_cob_ids(&self) -> (Vec<u16, RESERVED_COB_IDS>, bool) {
-        let fixed = [
-            CobId::emergency(self.node_id).raw(),
-            CobId::heartbeat(self.node_id).raw(),
-            crate::lss::LSS_REQUEST_COB,
-            crate::lss::LSS_RESPONSE_COB,
-        ];
-        let pdos = (0..TPDO)
-            .filter_map(|slot| self.tpdo.config_slot(slot).map(|c| c.cob_id))
-            .chain((0..RPDO).filter_map(|slot| self.rpdo.config_slot(slot).map(|c| c.cob_id)));
-        let monitored = self
-            .hb_monitors
-            .iter()
-            .flatten()
-            .map(|m| CobId::heartbeat(m.node_id()).raw());
-
-        let mut out = Vec::new();
-        let mut complete = true;
-        for cob in fixed.into_iter().chain(pdos).chain(monitored) {
-            if cob != 0 && !out.contains(&cob) && out.push(cob).is_err() {
-                complete = false;
-            }
-        }
-        (out, complete)
+    /// While `Some`, the node remains in `Initialising`, withholds boot-up, and
+    /// serves only LSS and NMT reset commands.
+    pub fn config_fault(&self) -> Option<ResetError> {
+        self.config_fault
     }
 
-    /// The configured SYNC COB-ID must not be one another CANopen service on
-    /// this node already uses.
-    ///
-    /// [`dispatch_frame`](Self::dispatch_frame) matches SYNC ahead of
-    /// everything but the SDO channels and returns unconditionally, so a
-    /// collision silently mutes the other service. Enforced by an assert in
-    /// [`Node::new`] for the static config; the runtime half is the SDO
-    /// server's 0x1005 download validation, which checks the same list.
-    fn sync_cob_id_is_unique(&self) -> bool {
-        let Some(sync) = self.sync.cob_id() else {
-            return true; // no SYNC object, nothing to collide with
-        };
-        let sdo_cobs = SdoCobIds {
-            default_rx: CobId::sdo_rx(self.node_id).raw(),
-            default_tx: CobId::sdo_tx(self.node_id).raw(),
-            extra_rx: &self.extra_sdo_rx,
-            extra_tx: &self.extra_sdo_tx,
-        };
-        if sync == CobId::nmt().raw() || sdo_cobs.claims(sync) {
-            return false;
-        }
-        // Built directly here rather than via `reserved_cob_ids`: at
-        // construction there is no capacity limit to work around, so the check
-        // is exact however many PDOs the node declares.
-        if sync == CobId::emergency(self.node_id).raw()
-            || sync == CobId::heartbeat(self.node_id).raw()
-            || sync == crate::lss::LSS_REQUEST_COB
-            || sync == crate::lss::LSS_RESPONSE_COB
-        {
-            return false;
-        }
-        for slot in 0..TPDO {
-            if self
-                .tpdo
-                .config_slot(slot)
-                .is_some_and(|c| c.cob_id == sync)
-            {
-                return false;
-            }
-        }
-        for slot in 0..RPDO {
-            if self
-                .rpdo
-                .config_slot(slot)
-                .is_some_and(|c| c.cob_id == sync)
-            {
-                return false;
-            }
-        }
-        !self
-            .hb_monitors
-            .iter()
-            .flatten()
-            .any(|m| CobId::heartbeat(m.node_id()).raw() == sync)
+    /// Read any object (application or stack-owned) through the composed OD view (RFC §6.2).
+    pub fn read_local(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError> {
+        self.composed_ref().read(index, subindex, buf)
     }
 
-    /// Re-read heartbeat configuration from the OD: producer heartbeat time
-    /// (0x1017) and consumer heartbeat entries (0x1016). Called at init,
-    /// after SDO writes, and on reset. If the OD has no 0x1017 entry, the
-    /// `NodeConfig` interval stays in effect.
-    ///
-    /// With `preserve_monitor_state`, monitors whose 0x1016 entry is
-    /// unchanged keep their runtime state (used for SDO rewrites, so touching
-    /// one entry doesn't restart the others). Without it, every monitor
-    /// restarts in `Waiting` (used for local resets: after reinitialization,
-    /// monitoring starts with the first heartbeat again).
-    fn sync_heartbeat_from_od(&mut self, preserve_monitor_state: bool) {
-        let mut buf2 = [0u8; 2];
-        if self.od.read(0x1017, 0, &mut buf2).is_ok() {
-            self.heartbeat.set_interval_ms(u16::from_le_bytes(buf2));
+    /// Write any application object (ignoring wire `ro`) or configurable stack object
+    /// (enforcing the full SDO commissioning & COB-ID plan rules), RFC §6.2.
+    pub fn write_local(
+        &mut self,
+        index: u16,
+        subindex: u8,
+        data: &[u8],
+    ) -> Result<(), LocalWriteError> {
+        let mode = WriteMode::Local {
+            nmt_state: self.nmt.state(),
+        };
+        let mut view = ComposedOdMut {
+            od: &mut self.od,
+            comm: &mut self.comm,
+            emcy: &mut self.emcy,
+            sync: &mut self.sync_cfg,
+            hb: &mut self.heartbeat,
+            tpdo: &mut self.tpdo,
+            rpdo: &mut self.rpdo,
+            identity: self.lss.identity(),
+            node_id: self.node_id,
+            max_hb_monitors: MAX_HEARTBEAT_MONITORS,
+            mode,
+            disabled_tpdo_cob: None,
+            sync_dirty: false,
+            hb_dirty: false,
+        };
+        let res = view.write_entry(index, subindex, data);
+        let disabled_cob = view.disabled_tpdo_cob;
+        let sync_dirty = view.sync_dirty;
+        let hb_dirty = view.hb_dirty;
+        if let Some(cob) = disabled_cob {
+            self.pending_sync_tpdo.retain(|f| f.raw_id() != cob);
         }
+        if res.is_ok() {
+            if sync_dirty {
+                apply_sync_scalars(
+                    &self.sync_cfg,
+                    &mut self.sync,
+                    &mut self.sync_producer,
+                    &mut self.sync_window,
+                );
+            }
+            if hb_dirty {
+                sync_hb_monitors_from_comm(self.comm.hb_consumers(), &mut self.hb_monitors, true);
+            }
+        }
+        res
+    }
 
-        // 0x1016 subindex N ↔ monitor slot N-1. Entry format:
-        // bits 0..16 consumer time in ms (0 = disabled), bits 16..24 node id.
-        let mut buf4 = [0u8; 4];
-        for slot in 0..MAX_HEARTBEAT_MONITORS {
-            let configured = self
-                .od
-                .read(0x1016, (slot + 1) as u8, &mut buf4)
-                .ok()
-                .and_then(|_| {
-                    let raw = u32::from_le_bytes(buf4);
-                    let time_ms = (raw & 0xFFFF) as u16;
-                    if time_ms == 0 {
-                        return None;
-                    }
-                    NodeId::new(((raw >> 16) & 0xFF) as u8).map(|node| (node, time_ms))
-                });
-            self.hb_monitors[slot] = match (configured, self.hb_monitors[slot].take()) {
-                (Some((node, time)), Some(existing))
-                    if preserve_monitor_state
-                        && existing.node_id() == node
-                        && existing.timeout_ms() == time =>
-                {
-                    Some(existing)
-                }
-                (Some((node, time)), Some(existing))
-                    if preserve_monitor_state && existing.node_id() == node =>
-                {
-                    Some(HeartbeatMonitor::new(node, time).with_boot_count(existing.boot_count()))
-                }
-                (Some((node, time)), _) => Some(HeartbeatMonitor::new(node, time)),
-                (None, _) => None,
-            };
-        }
+    fn restore_scalars_from_defaults(&mut self) {
+        let d = &OD::COMM_DEFAULTS;
+        self.sync_cfg = ScalarSyncConfig::from_defaults(d);
+        let emcy_cob = d
+            .emcy_cob_id
+            .map(|(c, _)| c)
+            .unwrap_or(CobIdSource::NodeRelative {
+                base: 0x080,
+                flags: 0,
+            });
+        let emcy_inh = d.emcy_inhibit_100us.map(|(v, _)| v).unwrap_or(0);
+        self.emcy.set_cob_id(emcy_cob);
+        self.emcy.set_inhibit_100us(emcy_inh);
+        let hb_ms = match d.hb_producer {
+            Some((ms, _)) => ms,
+            None => self.fallback_heartbeat_ms,
+        };
+        self.heartbeat.set_interval_ms(hb_ms);
     }
 
     /// Current producer heartbeat interval in ms (0 = disabled).
@@ -544,94 +525,7 @@ impl<
         self.heartbeat.interval_ms()
     }
 
-    /// Re-read the SYNC objects from the OD: 0x1005 (COB-ID SYNC message),
-    /// 0x1006 (communication cycle period, µs), 0x1007 (synchronous window
-    /// length, µs) and 0x1019 (synchronous counter overflow value). Called at
-    /// init, after SDO writes to those entries, and on reset — the same live
-    /// wiring 0x1017 gets.
-    ///
-    /// An OD that declares none of them keeps the CiA 301 defaults: consume
-    /// SYNC on 0x080, produce none. Declaring 0x1006 alone does *not* start
-    /// production — CiA 301 gates that on 0x1005 bit 30, so a node can be told
-    /// the cycle period (to size its own timing) without becoming the master.
-    /// Invalid or unsupported static 0x1005 values and invalid static 0x1019
-    /// values are programming errors and panic, matching the hard COB-ID
-    /// invariants checked by [`Node::new`]. SDO writes are aborted before they
-    /// can place such values in the OD.
-    fn sync_config_from_od(&mut self) {
-        let mut buf4 = [0u8; 4];
-
-        let sync_obj = if self.od.read(0x1005, 0, &mut buf4).is_ok() {
-            let raw = u32::from_le_bytes(buf4);
-            assert!(
-                crate::sync::is_supported_sync_cob_id(raw),
-                "OD 0x1005 contains an invalid or unsupported SYNC COB-ID value ({raw:#010X})"
-            );
-            // Checked above; keep the decoder fallible for callers that parse
-            // untrusted values outside Node construction.
-            SyncCobId::from_raw(raw)
-        } else {
-            Some(SyncCobId::DEFAULT)
-        };
-        // The configured value was checked above; only a missing object takes
-        // the default path.
-        let (cob_id, produce) = match sync_obj {
-            Some(s) => (s.cob_id, s.produce),
-            None => unreachable!(),
-        };
-        self.sync.set_cob_id(cob_id);
-
-        let period_us = if self.od.read(0x1006, 0, &mut buf4).is_ok() {
-            u32::from_le_bytes(buf4) as u64
-        } else {
-            0
-        };
-        let window_us = if self.od.read(0x1007, 0, &mut buf4).is_ok() {
-            u32::from_le_bytes(buf4) as u64
-        } else {
-            0
-        };
-        self.sync_window.configure(window_us);
-        let mut buf1 = [0u8; 1];
-        let overflow = if self.od.read(0x1019, 0, &mut buf1).is_ok() {
-            buf1[0]
-        } else {
-            0
-        };
-        assert!(
-            crate::sync::is_valid_sync_counter_overflow(overflow),
-            "OD 0x1019 contains an invalid SYNC counter overflow value ({overflow})"
-        );
-        self.sync.set_counter_overflow(overflow);
-        self.sync_producer
-            .configure(if produce { cob_id } else { 0 }, period_us, overflow);
-    }
-
-    /// Re-initialise everything SYNC-related that a CANopen reset touches:
-    /// the configuration (0x1005/0x1006/0x1007/0x1019) and the runtime state
-    /// built on top of it.
-    ///
-    /// The runtime reset is separate from `sync_config_from_od` on purpose.
-    /// Reconfiguration deliberately preserves the cycle phase and counters
-    /// when the OD values did not change, so an unrelated SDO write cannot
-    /// shift the SYNC phase — but a reset re-initialises communication
-    /// objects, so the phase, the counters and any PDO data still waiting for
-    /// a pulse must not survive it.
-    fn reset_sync_state(&mut self) {
-        self.sync_config_from_od();
-        self.sync.reset();
-        self.sync_producer.reset();
-        self.sync_window.reset();
-        self.pending_sync_tpdo.clear();
-        self.sync_tpdo_last_attempt_us = None;
-        self.rpdo.discard_pending();
-        self.rpdo.reset_deadline_monitoring();
-
-        self.tpdo.reset_communication_state();
-    }
-
-    /// Discard PDO work at the transition, before another queued NMT/SYNC
-    /// frame can restart the node in the same processing call.
+    /// Discard PDO work at the Operational exit boundary.
     fn leave_operational(&mut self) {
         self.rpdo.reset_deadline_monitoring();
         self.rpdo.discard_pending();
@@ -643,64 +537,20 @@ impl<
         self.sync_tpdo_last_attempt_us = None;
     }
 
-    /// COB-ID this node consumes SYNC on (OD 0x1005). A missing object uses
-    /// 0x080; construction rejects invalid or unsupported declared values.
-    /// The `Option` mirrors [`SyncConsumer::cob_id`](crate::sync::SyncConsumer::cob_id).
     pub fn sync_cob_id(&self) -> Option<u16> {
         self.sync.cob_id()
     }
 
-    /// Number of frames discarded for an unexpected payload length on the
-    /// configured SYNC COB-ID (the CiA 301 EMCY 0x8240 condition).
-    /// The counter saturates and survives NMT resets.
     pub fn sync_length_errors(&self) -> u32 {
         self.sync.length_errors()
     }
 
-    /// SYNC production period in µs (OD 0x1006), or 0 when this node is not
-    /// the SYNC producer.
     pub fn sync_period_us(&self) -> u64 {
         self.sync_producer.interval_us()
     }
 
-    /// OD 0x1007 synchronous window length in µs. Zero means no window
-    /// limit. A missing object has the same zero default.
     pub fn sync_window_us(&self) -> u64 {
         self.sync_window.length_us()
-    }
-
-    /// Mirror the resolved PDO COB-IDs into the OD comm-param entries.
-    ///
-    /// ODs generated by `object_dictionary!` store 0 for "predefined default"
-    /// COB-IDs; the actual value is only resolved once the node ID is known.
-    /// Writing it back makes SDO reads of 0x1400/0x1800 sub 1 return the real
-    /// COB-ID and makes `sync_pdo_from_od` idempotent across resets.
-    fn write_pdo_cob_ids_to_od(&mut self) {
-        let tpdo = (0..TPDO).filter_map(|slot| {
-            let config = self.tpdo.config_slot(slot)?;
-            Some((
-                0x1800 + pdo_od_offset(config.od_number, slot),
-                config.cob_id,
-                config.enabled,
-            ))
-        });
-        let rpdo = (0..RPDO).filter_map(|slot| {
-            let config = self.rpdo.config_slot(slot)?;
-            Some((
-                0x1400 + pdo_od_offset(config.od_number, slot),
-                config.cob_id,
-                config.enabled,
-            ))
-        });
-        for (index, cob_id, enabled) in tpdo.chain(rpdo) {
-            let mut previous = [0; 4];
-            let rtr_flag = match self.od.read(index, 1, &mut previous) {
-                Ok(4) => u32::from_le_bytes(previous) & 0x4000_0000,
-                _ => 0,
-            };
-            let raw = u32::from(cob_id) | rtr_flag | if enabled { 0 } else { 0x8000_0000 };
-            let _ = self.od.write(index, 1, &raw.to_le_bytes());
-        }
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -711,17 +561,6 @@ impl<
         self.nmt.state()
     }
 
-    /// Monotonic wrapping counter of this node's NMT state transitions.
-    ///
-    /// Increments on every actual NMT state change: remote Start, Stop, or
-    /// Pre-Operational commands that change state, Reset Node / Reset
-    /// Communication (including escalation while Initializing), local
-    /// [`request_reset`](Self::request_reset), boot completion, and
-    /// `auto_start`. Unchanged by commands for other nodes, no-op commands, or
-    /// periodic non-Operational cleanup inside [`process`](Self::process).
-    ///
-    /// Applications can tie authorization to a specific Operational period by
-    /// checking `node.state() == NmtState::Operational && node.nmt_session() == session`.
     pub const fn nmt_session(&self) -> NmtSession {
         self.nmt.session()
     }
@@ -730,21 +569,16 @@ impl<
         &self.od
     }
 
-    /// Returns a guard that provides mutable access to the OD.
+    /// Returns a guard that provides mutable access to the application OD.
     ///
-    /// When the guard is dropped, any TPDO-mapped fields that changed are
-    /// automatically latched for the next eligible event-driven TPDO.
-    ///
-    /// For batch updates, bind the guard to avoid repeated snapshots:
-    /// ```ignore
-    /// {
-    ///     let mut od = node.od_mut();
-    ///     od.button = 1;
-    ///     od.echo_out = 42;
-    /// } // single diff, notifies both
-    /// ```
+    /// On drop, compares the transmitted payload of each event-driven TPDO
+    /// (through the composed view) and latches any TPDO whose bits changed.
     pub fn od_mut(&mut self) -> OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE> {
-        let snapshot = core::array::from_fn(|slot| self.tpdo.event_payload(slot, &self.od));
+        let snapshot = core::array::from_fn(|slot| {
+            let view = self.composed_ref();
+            self.tpdo
+                .event_payload(&self.comm, self.node_id, slot, &view)
+        });
         OdGuard {
             node: self,
             snapshot,
@@ -768,39 +602,31 @@ impl<
     }
 
     /// Report an emergency error and set the corresponding register bits.
-    /// Queues an EMCY for `process()` to send in Pre-Operational or Operational
-    /// once the transport accepts it; Stopped defers transmission.
-    ///
-    /// `register_bits` should be a combination of `emcy::error_register::*` constants.
+    /// Latches any event-driven TPDO that maps `0x1001:0` (RFC §6.5).
     pub fn set_error(&mut self, error_code: u16, register_bits: u8, vendor_data: &[u8]) {
+        let before = self.emcy.error_register();
         self.emcy.set_error(error_code, register_bits, vendor_data);
-        self.mirror_error_register();
-    }
-
-    /// Keep OD 0x1001 equal to the EMCY producer's register, and trigger
-    /// event-driven TPDOs that map it.
-    fn mirror_error_register(&mut self) {
-        let value = self.emcy.error_register();
-        let mut old = [0u8; 8];
-        let changed = !matches!(self.od.read(0x1001, 0, &mut old), Ok(1) if old[0] == value);
-        self.od.store_error_register(value);
-        if changed {
+        if self.emcy.error_register() != before {
             self.notify_changed(0x1001, 0);
         }
     }
 
-    /// Clear error register bits. A change queues an
-    /// "error reset" EMCY frame (code 0x0000) under the same transmission
-    /// conditions as [`set_error`](Self::set_error).
+    /// Clear error register bits. Latches any event-driven TPDO that maps `0x1001:0`.
     pub fn clear_error(&mut self, register_bits: u8) {
+        let before = self.emcy.error_register();
         self.emcy.clear_error(register_bits);
-        self.mirror_error_register();
+        if self.emcy.error_register() != before {
+            self.notify_changed(0x1001, 0);
+        }
     }
 
     /// Clear all errors and send an error-reset EMCY.
     pub fn clear_all_errors(&mut self) {
+        let before = self.emcy.error_register();
         self.emcy.clear_all();
-        self.mirror_error_register();
+        if self.emcy.error_register() != before {
+            self.notify_changed(0x1001, 0);
+        }
     }
 
     /// Current error register value (OD 0x1001).
@@ -808,20 +634,10 @@ impl<
         self.emcy.error_register()
     }
 
-    /// Drain the next OD event from the queue.
-    ///
-    /// Call this in the main loop after `process()` to react to OD changes
-    /// made by the protocol stack (SDO downloads, RPDO writes).
     pub fn next_event(&mut self) -> Option<OdEvent> {
         self.event_queue.pop_front()
     }
 
-    /// Drain the next OD event and decode it into the OD's typed change enum.
-    ///
-    /// Events without an application-level variant (e.g. writes to
-    /// auto-generated PDO communication parameters) are skipped. The value
-    /// carried by the variant is read at drain time, so a burst of writes to
-    /// the same entry yields the freshest value.
     pub fn next_change(&mut self) -> Option<OD::Change>
     where
         OD: crate::od::OdChanges,
@@ -834,49 +650,31 @@ impl<
         None
     }
 
-    /// Resolved COB-ID of the TPDO with the given CANopen number
-    /// (`PdoNumber::of::<1>()` = TPDO1), if declared.
+    /// Resolved COB-ID of the TPDO with the given CANopen number, if declared.
     pub fn tpdo_cob_id(&self, number: PdoNumber) -> Option<CobId> {
-        // cob_id 0 = predefined default not yet resolved — never a valid PDO
-        // COB-ID (it is the NMT id), so report it as absent.
-        self.tpdo
-            .config(number)
-            .filter(|c| c.cob_id != 0)
-            .and_then(|c| CobId::new(c.cob_id))
+        let slot = self.comm.find_pdo_slot(PdoDir::Tx, number)?;
+        let cob = self.comm.pdo(PdoDir::Tx, slot).cob.cob_id(self.node_id);
+        if cob == 0 {
+            None
+        } else {
+            CobId::new(cob)
+        }
     }
 
-    /// Resolved COB-ID of the RPDO with the given CANopen number
-    /// (`PdoNumber::of::<1>()` = RPDO1), if declared.
+    /// Resolved COB-ID of the RPDO with the given CANopen number, if declared.
     pub fn rpdo_cob_id(&self, number: PdoNumber) -> Option<CobId> {
-        self.rpdo
-            .config(number)
-            .filter(|c| c.cob_id != 0)
-            .and_then(|c| CobId::new(c.cob_id))
+        let slot = self.comm.find_pdo_slot(PdoDir::Rx, number)?;
+        let cob = self.comm.pdo(PdoDir::Rx, slot).cob.cob_id(self.node_id);
+        if cob == 0 {
+            None
+        } else {
+            CobId::new(cob)
+        }
     }
 
-    /// Does the RPDO with the given CANopen number lack an in-deadline
-    /// reception? (`PdoNumber::of::<79>()` = RPDO79, sparse or not.)
-    ///
-    /// Deadline monitoring (CiA 301 RPDO event timer, comm param sub 5) is
-    /// enabled per RPDO via `deadline = ...` in the DSL or an SDO write to
-    /// 0x1400 + N - 1 sub 5 (in Pre-Operational). For a monitored RPDO this
-    /// level query reads `true` whenever the data is not fresh: **initially,
-    /// before the first frame ever arrives** (including right after entering
-    /// Operational), and again once the gap since the last frame exceeds the
-    /// deadline — until the next reception clears it. Unmonitored or
-    /// undeclared RPDOs always read `false`. The mapped OD entries keep
-    /// their last received values throughout.
-    ///
-    /// The `OdEventSource::RpdoDeadline` event channel is narrower: it arms
-    /// on first reception and fires once per silence period, so no event (and
-    /// no app-level EMCY built on it) occurs before the counterpart has ever
-    /// spoken.
-    ///
-    /// Detection latency equals the `process()` call period. The stack never
-    /// sends EMCY automatically — report `EmcyErrorCode::RpdoTimeout`
-    /// (0x8250) via [`set_error`](Self::set_error) if the bus should know.
+    /// Does the RPDO with the given CANopen number lack an in-deadline reception?
     pub fn rpdo_deadline_expired(&self, number: PdoNumber) -> bool {
-        self.rpdo.deadline_expired(number)
+        self.rpdo.deadline_expired(&self.comm, self.node_id, number)
     }
 
     /// Drain the next heartbeat-consumer event (0x1016 monitoring).
@@ -936,105 +734,163 @@ impl<
         self.emcy.dropped()
     }
 
-    /// Request a CANopen-layer reset from the application.
+    /// Request a CANopen-layer reset from the application (RFC §10.4).
     ///
-    /// This triggers the same reset sequence as an NMT Reset command from an
-    /// external master: the node aborts any in-progress SDO transfer, re-syncs
-    /// PDO config from the OD, and re-enters Initializing. On the next
-    /// `process()` call, the boot sequence runs (boot heartbeat, transition to
-    /// PreOperational or Operational per `auto_start`).
-    ///
-    /// Use `ResetApplication` for a full reset (e.g., after firmware update) or
-    /// `ResetCommunication` to re-initialize only communication parameters.
+    /// Marks the reset pending; the next [`process`](Self::process) call restores
+    /// `OD::COMM_DEFAULTS`, invokes `NodeHooks::on_reset`, and sends boot-up only
+    /// if the hook and post-reset COB-ID plan succeed.
     pub fn request_reset(&mut self, reset_type: ResetType) {
         self.nmt.reset();
-        self.apply_reset(reset_type);
+        self.booted = false;
+        self.pending_reset = Some(match reset_type {
+            ResetType::Application => ResetCause::Application,
+            ResetType::Communication => ResetCause::Communication,
+        });
     }
 
-    fn apply_reset(&mut self, reset_type: ResetType) {
-        self.reset_event = Some(reset_type);
-        self.booted = false;
-        self.abort_all_sdo_transfers();
-        self.sync_pdo_from_od();
-        self.sync_heartbeat_from_od(false);
-        self.reset_sync_state();
-        let clear_errors = matches!(reset_type, ResetType::Application);
-        self.emcy.reset(clear_errors);
-        if clear_errors {
-            self.od.store_error_register(0);
+    fn apply_reset(&mut self, cause: ResetCause, hooks: &mut impl NodeHooks<OD>) {
+        if cause != ResetCause::PowerOn {
+            self.reset_event = Some(match cause {
+                ResetCause::Application => ResetType::Application,
+                ResetCause::Communication => ResetType::Communication,
+                ResetCause::PowerOn => unreachable!(),
+            });
         }
+        self.booted = false;
+        self.config_fault = None;
+
+        // 1. Abort all SDO channels and clear pending slots.
+        self.abort_all_sdo_transfers();
+
+        // 2. Reset runtime state.
+        self.tpdo.reset_communication_state();
+        self.rpdo.discard_pending();
+        self.rpdo.reset_deadline_monitoring();
+        self.sync.reset();
+        self.sync_producer.reset();
+        self.sync_window.reset();
+        self.pending_sync_tpdo.clear();
+        self.sync_tpdo_last_attempt_us = None;
+        let clear_errors = !matches!(cause, ResetCause::Communication);
+        self.emcy.reset(clear_errors);
         self.lss.reset_selection();
+
+        // 3. Restore comm store and scalars from OD::COMM_DEFAULTS, and apply pending LSS node ID.
+        self.comm.restore_defaults(&OD::COMM_DEFAULTS);
+        self.restore_scalars_from_defaults();
+        if let Some(new_id) = self.lss.take_pending_node_id() {
+            self.node_id = new_id;
+            self.emcy.set_node_id(new_id);
+            self.heartbeat.set_node_id(new_id);
+        }
+        apply_sync_scalars(
+            &self.sync_cfg,
+            &mut self.sync,
+            &mut self.sync_producer,
+            &mut self.sync_window,
+        );
+        sync_hb_monitors_from_comm(self.comm.hb_consumers(), &mut self.hb_monitors, false);
+
+        // 4. Invoke synchronous NodeHooks::on_reset for deployment replay and app reset.
+        let hook_result = {
+            let mut writer = NodeResetWriter {
+                comm: &mut self.comm,
+                emcy: &mut self.emcy,
+                sync_cfg: &mut self.sync_cfg,
+                sync: &mut self.sync,
+                sync_producer: &mut self.sync_producer,
+                sync_window: &mut self.sync_window,
+                hb: &mut self.heartbeat,
+                hb_monitors: &mut self.hb_monitors,
+                tpdo: &mut self.tpdo,
+                rpdo: &mut self.rpdo,
+                identity: self.lss.identity(),
+                node_id: self.node_id,
+            };
+            let mut ctx = ResetCtx::new(cause, self.node_id, &mut self.od, &mut writer);
+            hooks.on_reset(cause, &mut ctx)
+        };
+
+        if let Err(err) = hook_result {
+            self.config_fault = Some(err);
+        } else if !validate_cob_id_plan(
+            &self.comm,
+            &self.sync_cfg,
+            self.emcy.cob_id_source(),
+            self.node_id,
+            MAX_HEARTBEAT_MONITORS,
+        ) {
+            self.config_fault = Some(ResetError::PlanCollision);
+        }
+
         #[cfg(feature = "embassy")]
         if let Some(signal) = self.event_signal {
             signal.signal(());
         }
     }
 
-    /// Take the most recent CANopen reset observed by this node.
-    ///
-    /// Communication reinitialization is owned by the stack. Applications
-    /// use this event for state outside the OD that distinguishes Reset
-    /// Application from Reset Communication. Multiple unobserved resets
-    /// coalesce to the latest type.
     pub fn take_reset_event(&mut self) -> Option<ResetType> {
         self.reset_event.take()
     }
 
-    /// Mark an OD entry as changed by the application.
-    ///
-    /// On the next `process()` call, an asynchronous event-driven TPDO (type
-    /// 254/255) mapping this entry is sent when its inhibit time permits. A
-    /// synchronous acyclic TPDO (type 0) latches the event and sends at the
-    /// next SYNC. Synchronous cyclic TPDOs (types 1..=240) ignore it.
     pub fn notify_changed(&mut self, index: u16, subindex: u8) {
-        self.tpdo.notify_changed(index, subindex);
+        self.tpdo
+            .notify_changed(&self.comm, self.node_id, index, subindex);
     }
 
-    /// Set a signal for protocol events and resets.
-    ///
-    /// The signal should live in a `static` so it can be awaited from a separate
-    /// async task:
-    ///
-    /// ```ignore
-    /// static EVENT_SIGNAL: OdEventSignal = OdEventSignal::new();
-    ///
-    /// // Setup:
-    /// node.set_event_signal(&EVENT_SIGNAL);
-    ///
-    /// // Async task:
-    /// loop {
-    ///     EVENT_SIGNAL.wait().await;
-    ///     // access node (e.g. via Mutex) to drain events
-    /// }
-    /// ```
     #[cfg(feature = "embassy")]
     pub fn set_event_signal(&mut self, signal: &'static OdEventSignal) {
         self.event_signal = Some(signal);
     }
 
-    /// Main processing function. Call this periodically (e.g., every 1ms).
-    ///
-    /// Drains received frames from the transport, handles protocol logic,
-    /// and queues outgoing frames (heartbeat, PDO, SDO responses). All timers,
-    /// timeouts, and periodic producers are driven by `clock`, so calling
-    /// `process()` multiple times within the same tick or at the same
-    /// timestamp is safe.
+    fn extra_sdo_rx(&self, i: usize) -> u16 {
+        self.comm
+            .sdo_servers()
+            .get(i)
+            .map(|s| s.cob_rx.cob_id(self.node_id))
+            .unwrap_or(0)
+    }
+
+    fn extra_sdo_tx(&self, i: usize) -> u16 {
+        self.comm
+            .sdo_servers()
+            .get(i)
+            .map(|s| s.cob_tx.cob_id(self.node_id))
+            .unwrap_or(0)
+    }
+
+    /// Main processing function (Phase 2a.1 transitional entry point; replaced by
+    /// `on_rx` / `advance` / `poll_transmit` in Phase 2b).
     pub fn process(
         &mut self,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         clock: &impl Clock,
+        hooks: &mut impl NodeHooks<OD>,
     ) {
         let now = clock.now_us();
+
+        // Run any pending reset (including initial PowerOn) before boot-up or service.
+        if let Some(cause) = self.pending_reset.take() {
+            self.apply_reset(cause, hooks);
+        }
+
+        // If the last reset failed, stay Initialising: no boot-up, no PDO/SDO/SYNC/EMCY/HB.
+        // Only LSS and NMT reset commands are served (RFC §10.4).
+        if self.config_fault.is_some() {
+            loop {
+                match transport.receive() {
+                    Ok(frame) => self.dispatch_faulted_frame(&frame, transport, hooks),
+                    Err(nb::Error::WouldBlock) | Err(nb::Error::Other(_)) => break,
+                }
+            }
+            if self.config_fault.is_some() {
+                return;
+            }
+        }
 
         // Boot sequence
         if !self.booted {
             let boot_frame = self.heartbeat.send_boot(now);
-            // The boot-up message announces the transition to
-            // Pre-Operational, so a full transmit queue postpones the whole
-            // boot to the next call instead of losing the frame. Received
-            // frames stay queued in the transport meanwhile, exactly as they
-            // do behind a reset. Any other transport error is not
-            // retryable; the boot then proceeds without the frame.
             if let Err(nb::Error::WouldBlock) = transport.transmit(&boot_frame) {
                 return;
             }
@@ -1046,29 +902,33 @@ impl<
             }
         }
 
-        // Expire stale SDO work before accepting requests. Retry only after RX,
-        // so a queued NMT reset/client abort can cancel it before handoff.
+        // Expire stale SDO work before accepting requests.
         self.sdo_tx
             .begin_poll(&mut self.sdo_server, CobId::sdo_tx(self.node_id).raw(), now);
         for i in 0..SDO {
-            self.extra_sdo_pending_tx[i].begin_poll(
-                &mut self.extra_sdo[i],
-                self.extra_sdo_tx[i],
-                now,
-            );
+            let tx_cob = self.extra_sdo_tx(i);
+            self.extra_sdo_pending_tx[i].begin_poll(&mut self.extra_sdo[i], tx_cob, now);
         }
 
         // Drain incoming frames
         loop {
             match transport.receive() {
-                Ok(frame) => self.dispatch_frame(&frame, transport, now),
-                Err(nb::Error::WouldBlock) => break,
-                Err(nb::Error::Other(_)) => break,
+                Ok(frame) => {
+                    if self.config_fault.is_some() {
+                        self.dispatch_faulted_frame(&frame, transport, hooks);
+                    } else {
+                        self.dispatch_frame(&frame, transport, now, hooks);
+                    }
+                }
+                Err(nb::Error::WouldBlock) | Err(nb::Error::Other(_)) => break,
             }
         }
 
-        // SDO responses, timeout aborts and block segments share the same
-        // bounded pending slot on each independently serviced channel.
+        if self.config_fault.is_some() {
+            return;
+        }
+
+        // Service SDO TX slots
         self.sdo_tx.service(
             &mut self.sdo_server,
             CobId::sdo_tx(self.node_id).raw(),
@@ -1076,26 +936,11 @@ impl<
             now,
         );
         for i in 0..SDO {
-            self.extra_sdo_pending_tx[i].service(
-                &mut self.extra_sdo[i],
-                self.extra_sdo_tx[i],
-                transport,
-                now,
-            );
+            let tx_cob = self.extra_sdo_tx(i);
+            self.extra_sdo_pending_tx[i].service(&mut self.extra_sdo[i], tx_cob, transport, now);
         }
 
-        // SYNC production (OD 0x1005 bit 30 + 0x1006). A producing node also
-        // applies the pulse to itself: the transports here do not loop TX back
-        // to RX, so waiting to receive our own SYNC would mean never seeing
-        // one. Stopped takes no part in bus traffic beyond NMT and error
-        // control, so no SYNC is generated there.
-        // The local pulse is applied only once the transport has accepted the
-        // frame. Dropping it silently would be worse than a missing frame:
-        // the bus would never see
-        // the pulse while this node committed its synchronous RPDOs and
-        // advanced its TPDO cycle, leaving the two disagreeing about which
-        // pulse is which. On refusal the producer keeps the pulse and offers
-        // it again next cycle.
+        // SYNC production
         if self.booted && self.nmt.state() != NmtState::Stopped {
             if let Some(sync_frame) = self.sync_producer.poll(now) {
                 if transport.transmit(&sync_frame).is_ok() {
@@ -1105,19 +950,13 @@ impl<
             }
         }
 
-        // A synchronous TPDO refused by a full transport remains eligible
-        // only inside OD 0x1007's window. The pulse path already made one
-        // attempt at `now`, so this is a no-op in that same call and becomes a
-        // retry on a later processing tick.
         self.retry_pending_sync_tpdo(transport, now);
 
-        // RPDO deadline monitoring (CiA 301 event timer, comm param sub 5).
-        // Only meaningful in Operational — outside it, PDO traffic
-        // legitimately stops, so the monitoring state is discarded and
-        // re-arms on the first reception after returning to Operational.
+        // RPDO deadline monitoring
         if self.nmt.state() == NmtState::Operational {
             let mut expired = Vec::<PdoNumber, RPDO>::new();
-            self.rpdo.check_deadlines(now, &mut expired);
+            self.rpdo
+                .check_deadlines(&self.comm, self.node_id, now, &mut expired);
             for &number in &expired {
                 if self.event_queue.is_full() {
                     let _ = self.event_queue.pop_front();
@@ -1130,15 +969,10 @@ impl<
                 });
             }
         } else {
-            // PDO data that never reached a SYNC must not act after the node
-            // has stopped processing PDOs: buffered RPDO frames would land in
-            // the OD, and a latched type-0 trigger would fire a TPDO, on the
-            // first pulse after returning to Operational.
             self.leave_operational();
         }
 
-        // A reset received above leaves boot pending until the next call.
-        // Do not emit a periodic zero-state frame masquerading as boot-up.
+        // Periodic heartbeat
         if self.booted {
             if let Some(hb) = self.heartbeat.pending(now, self.nmt.state()) {
                 if transport.transmit(&hb).is_ok() {
@@ -1147,9 +981,7 @@ impl<
             }
         }
 
-        // Heartbeat consumer timeouts (0x1016). Unlike RPDO deadlines this is
-        // not gated on Operational: error control stays active in every
-        // post-boot NMT state.
+        // Heartbeat consumer timeouts
         for monitor in self.hb_monitors.iter_mut().flatten() {
             if let Some(evt) = monitor.check_timeout(now) {
                 if self.hb_event_queue.is_full() {
@@ -1160,29 +992,42 @@ impl<
             }
         }
 
-        // EMCY is available only in Pre-Operational and Operational. Keep
-        // the bounded error history while stopped, but do not transmit it.
+        // EMCY (respects 0x1014 valid bit and 0x1015 inhibit time)
         if self.booted
             && matches!(
                 self.nmt.state(),
                 NmtState::PreOperational | NmtState::Operational
             )
         {
-            while let Some(emcy_frame) = self.emcy.peek_pending() {
-                if transport.transmit(emcy_frame).is_err() {
+            while self.emcy.can_transmit(now) {
+                let Some(emcy_frame) = self.emcy.peek_pending() else {
+                    break;
+                };
+                if transport.transmit(&emcy_frame).is_err() {
                     break;
                 }
                 self.emcy.take_pending();
+                self.emcy.confirm_sent(now);
             }
         }
 
-        // TPDO event timers + dirty-triggered sends (only in Operational)
+        // TPDO event timers + dirty-triggered sends (through composed view so 0x1001 works)
         if self.nmt.state() == NmtState::Operational {
+            let view = ComposedOdRef {
+                od: &self.od,
+                comm: &self.comm,
+                emcy: &self.emcy,
+                sync: &self.sync_cfg,
+                hb: &self.heartbeat,
+                identity: self.lss.identity(),
+                node_id: self.node_id,
+            };
             self.tpdo
-                .poll_with(&self.od, now, |frame| transport.transmit(frame).is_ok());
+                .poll_with(&self.comm, self.node_id, &view, now, |frame| {
+                    transport.transmit(frame).is_ok()
+                });
         }
 
-        // Wake async waiters if events are pending
         #[cfg(feature = "embassy")]
         if !self.event_queue.is_empty() || !self.hb_event_queue.is_empty() {
             if let Some(signal) = self.event_signal {
@@ -1191,79 +1036,37 @@ impl<
         }
     }
 
-    /// Re-read PDO configuration from the OD (entries 0x1400-0x1BFF) and
-    /// update the PDO engines. Call after SDO writes to PDO parameter entries,
-    /// or at init to load config from OD.
-    pub fn sync_pdo_from_od(&mut self) {
-        let mut buf4 = [0u8; 4];
-        let mut buf2 = [0u8; 2];
-
-        for n in 0..TPDO {
-            if let Some(config) = self.tpdo.config_slot_mut(n) {
-                let off = pdo_od_offset(config.od_number, n);
-                let comm_idx = 0x1800 + off;
-                let map_idx = 0x1A00 + off;
-
-                if self.od.read(comm_idx, 1, &mut buf4).is_ok() {
-                    let raw = u32::from_le_bytes(buf4);
-                    // COB-ID 0 means "not resolved yet" (predefined default
-                    // pending) — never a valid PDO COB-ID, so treat as disabled.
-                    config.enabled = (raw & 0x8000_0000) == 0 && (raw & 0x7FF) != 0;
-                    config.cob_id = (raw & 0x7FF) as u16;
-                }
-                if self.od.read(comm_idx, 2, &mut buf4).is_ok() {
-                    config.transmission_type = buf4[0];
-                }
-                if self.od.read(comm_idx, 3, &mut buf2).is_ok() {
-                    config.inhibit_time_100us = u16::from_le_bytes(buf2);
-                }
-                if self.od.read(comm_idx, 5, &mut buf2).is_ok() {
-                    config.event_timer_ms = u16::from_le_bytes(buf2);
-                }
-
-                // Read mapping count, then mapping entries
-                if self.od.read(map_idx, 0, &mut buf4).is_ok() {
-                    config.mappings.clear();
-                    let count = buf4[0].min(PDO_MAX_MAPPINGS as u8);
-                    for sub in 1..=count {
-                        if self.od.read(map_idx, sub, &mut buf4).is_ok() {
-                            let _ = config
-                                .mappings
-                                .push(PdoMapping::from_mapping_value(u32::from_le_bytes(buf4)));
-                        }
-                    }
-                }
+    fn dispatch_faulted_frame(
+        &mut self,
+        frame: &CanFrame,
+        transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
+        hooks: &mut impl NodeHooks<OD>,
+    ) {
+        if frame.raw_id() == crate::lss::LSS_REQUEST_COB {
+            if let Some(resp) = self.lss.process_with_validator(frame, |candidate| {
+                validate_lss_candidate_node_id::<OD>(candidate, MAX_HEARTBEAT_MONITORS)
+            }) {
+                let _ = transport.transmit(&resp);
             }
+            return;
         }
-
-        for n in 0..RPDO {
-            if let Some(config) = self.rpdo.config_slot_mut(n) {
-                let off = pdo_od_offset(config.od_number, n);
-                let comm_idx = 0x1400 + off;
-                let map_idx = 0x1600 + off;
-
-                if self.od.read(comm_idx, 1, &mut buf4).is_ok() {
-                    let raw = u32::from_le_bytes(buf4);
-                    config.enabled = (raw & 0x8000_0000) == 0 && (raw & 0x7FF) != 0;
-                    config.cob_id = (raw & 0x7FF) as u16;
-                }
-                if self.od.read(comm_idx, 2, &mut buf4).is_ok() {
-                    config.transmission_type = buf4[0];
-                }
-                if self.od.read(comm_idx, 5, &mut buf2).is_ok() {
-                    config.deadline_ms = u16::from_le_bytes(buf2);
-                }
-
-                if self.od.read(map_idx, 0, &mut buf4).is_ok() {
-                    config.mappings.clear();
-                    let count = buf4[0].min(PDO_MAX_MAPPINGS as u8);
-                    for sub in 1..=count {
-                        if self.od.read(map_idx, sub, &mut buf4).is_ok() {
-                            let _ = config
-                                .mappings
-                                .push(PdoMapping::from_mapping_value(u32::from_le_bytes(buf4)));
-                        }
+        if frame.raw_id() == CobId::nmt().raw() && frame.raw_dlc() == 2 {
+            let data = frame.data();
+            let target = data[1];
+            if target != 0 && target != self.node_id.raw() {
+                return;
+            }
+            if let Some(cmd) = NmtCommand::from_byte(data[0]) {
+                match cmd {
+                    NmtCommand::ResetNode => {
+                        self.nmt.reset();
+                        self.apply_reset(ResetCause::Application, hooks);
                     }
+                    NmtCommand::ResetCommunication => {
+                        self.nmt.reset();
+                        self.apply_reset(ResetCause::Communication, hooks);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1281,10 +1084,6 @@ impl<
         }
     }
 
-    /// Process an SDO request against the selected server (the default 0x1200
-    /// channel or an additional 0x1201+ channel) and transmit the response on
-    /// that server's tx COB-ID. All servers share the OD, event queue, and
-    /// config-resync path; only the transfer state machine and COB-IDs differ.
     fn handle_sdo_request(
         &mut self,
         sel: SdoServerSel,
@@ -1292,13 +1091,10 @@ impl<
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         now: u64,
     ) {
-        // SDO is available only in Pre-Operational and Operational. In
-        // particular, requests queued behind a reset must wait for boot.
         if !matches!(
             self.nmt.state(),
             NmtState::PreOperational | NmtState::Operational
-        )
-            || frame.raw_dlc() != 8
+        ) || frame.raw_dlc() != 8
         {
             return;
         }
@@ -1308,7 +1104,6 @@ impl<
             SdoServerSel::Extra(i) => &mut self.extra_sdo_pending_tx[i],
         };
         if req[0] == 0x80 {
-            // Client aborts must still be serviced while TX is blocked.
             pending.frame = None;
         } else if pending.frame.is_some() {
             return;
@@ -1316,51 +1111,55 @@ impl<
         let mut resp = [0u8; 8];
         let state = self.nmt.state();
         let was_full = self.event_queue.is_full();
-        let heartbeat_consumer_count = self
-            .od
-            .sub_count(0x1016)
-            .unwrap_or(0)
-            .min(MAX_HEARTBEAT_MONITORS as u8);
 
-        // The COB-ID plan every server validates config downloads against, so a
-        // client cannot park a PDO or a heartbeat producer on an SDO channel,
-        // nor move SYNC onto any other service
-        // (`Node::new` enforces the same invariants for the static config).
-        let (reserved, reserved_complete) = self.reserved_cob_ids();
         let ctx = SdoContext {
             nmt_state: state,
             now_us: now,
-            heartbeat_consumer_count,
-            cob_ids: SdoCobIds {
-                default_rx: CobId::sdo_rx(self.node_id).raw(),
-                default_tx: CobId::sdo_tx(self.node_id).raw(),
-                extra_rx: &self.extra_sdo_rx,
-                extra_tx: &self.extra_sdo_tx,
-            },
-            reserved_cob_ids: ReservedCobIds {
-                ids: &reserved,
-                truncated: !reserved_complete,
-            },
-            sync_cob_id: self.sync.cob_id().unwrap_or(0),
+            heartbeat_consumer_count: 0,
+            cob_ids: SdoCobIds::default(),
+            reserved_cob_ids: ReservedCobIds::default(),
+            sync_cob_id: 0,
         };
 
-        // Disjoint field borrows: the selected server plus `self.od` /
-        // `self.event_queue`. Kept in per-arm expressions so the borrow checker
-        // sees the fields as separate.
+        let mut composed = ComposedOdMut {
+            od: &mut self.od,
+            comm: &mut self.comm,
+            emcy: &mut self.emcy,
+            sync: &mut self.sync_cfg,
+            hb: &mut self.heartbeat,
+            tpdo: &mut self.tpdo,
+            rpdo: &mut self.rpdo,
+            identity: self.lss.identity(),
+            node_id: self.node_id,
+            max_hb_monitors: MAX_HEARTBEAT_MONITORS,
+            mode: WriteMode::Sdo { nmt_state: state },
+            disabled_tpdo_cob: None,
+            sync_dirty: false,
+            hb_dirty: false,
+        };
+
         let ok = match sel {
             SdoServerSel::Default => self
                 .sdo_server
-                .process_with_context(&req, &mut self.od, &mut resp, &mut self.event_queue, ctx)
+                .process_with_context(&req, &mut composed, &mut resp, &mut self.event_queue, ctx)
                 .is_ok(),
             SdoServerSel::Extra(i) => self.extra_sdo[i]
-                .process_with_context(&req, &mut self.od, &mut resp, &mut self.event_queue, ctx)
+                .process_with_context(&req, &mut composed, &mut resp, &mut self.event_queue, ctx)
                 .is_ok(),
         };
+
+        let disabled_cob = composed.disabled_tpdo_cob;
+        let sync_dirty = composed.sync_dirty;
+        let hb_dirty = composed.hb_dirty;
+
+        if let Some(cob) = disabled_cob {
+            self.pending_sync_tpdo.retain(|f| f.raw_id() != cob);
+        }
 
         if ok {
             let resp_cob = match sel {
                 SdoServerSel::Default => CobId::sdo_tx(self.node_id).raw(),
-                SdoServerSel::Extra(i) => self.extra_sdo_tx[i],
+                SdoServerSel::Extra(i) => self.extra_sdo_tx(i),
             };
             let pending = match sel {
                 SdoServerSel::Default => &mut self.sdo_tx,
@@ -1369,40 +1168,27 @@ impl<
             pending.queue(resp_cob, resp, now);
             pending.try_send(transport);
         }
-        // Resync runtime services whose config lives in the OD. Signalled
-        // directly by the SDO server rather than via the event queue: an
-        // overflowing queue must not be able to swallow a config change.
+
         let committed = match sel {
             SdoServerSel::Default => self.sdo_server.take_committed_write(),
             SdoServerSel::Extra(i) => self.extra_sdo[i].take_committed_write(),
         };
-        // Every committed download emits one OD event. An upload or rejected
-        // download emits none, so queue fullness alone is not evidence that an
-        // event was dropped.
         if was_full && committed.is_some() {
             self.event_overflow_count = self.event_overflow_count.saturating_add(1);
         }
-        if let Some((index, _)) = committed {
-            if (0x1400..=0x1BFF).contains(&index) {
-                self.sync_pdo_from_od();
-            }
-            if index == 0x1016 || index == 0x1017 {
-                self.sync_heartbeat_from_od(true);
-            }
-            if index == 0x1005 || index == 0x1006 || index == 0x1007 || index == 0x1019 {
-                self.sync_config_from_od();
-            }
+        if sync_dirty {
+            apply_sync_scalars(
+                &self.sync_cfg,
+                &mut self.sync,
+                &mut self.sync_producer,
+                &mut self.sync_window,
+            );
+        }
+        if hb_dirty {
+            sync_hb_monitors_from_comm(self.comm.hb_consumers(), &mut self.hb_monitors, true);
         }
     }
 
-    /// Retry synchronous TPDOs which the transport refused on the pulse.
-    ///
-    /// The generic `embedded_can::nb::Can` boundary can tell us a frame was
-    /// refused, but has no operation for recalling a frame after the driver
-    /// accepted it. We therefore enforce 0x1007 on every stack-owned pending
-    /// frame; transports should keep accepted synchronous traffic prompt (as
-    /// CAN priority normally does) because the stack cannot cancel their
-    /// private hardware queue after the window closes.
     fn retry_pending_sync_tpdo(
         &mut self,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
@@ -1433,15 +1219,6 @@ impl<
         }
     }
 
-    /// One SYNC pulse: commit buffered synchronous RPDOs, then sample and send
-    /// synchronous TPDOs.
-    ///
-    /// The order is the point of SYNC. Setpoints received since the last pulse
-    /// land in the OD first, as one coherent update, so a TPDO sampled in the
-    /// same pulse reports the post-SYNC state rather than a mix of both sides.
-    ///
-    /// Gated on Operational: PDOs do not flow in any other NMT state, and
-    /// `process()` discards buffered RPDO data on the way out of it.
     fn handle_sync(
         &mut self,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
@@ -1451,18 +1228,26 @@ impl<
             return;
         }
 
-        // A new pulse supersedes any TPDO the previous cycle never placed in
-        // the transport. Open the new 0x1007 window before making this pulse's
-        // transmit attempts.
         self.pending_sync_tpdo.clear();
         self.sync_window.open(now);
         self.sync_tpdo_last_attempt_us = Some(now);
 
-        let dropped = self.rpdo.on_sync(&mut self.od, &mut self.event_queue);
+        let dropped = self
+            .rpdo
+            .on_sync(&self.comm, &mut self.od, &mut self.event_queue);
         self.event_overflow_count = self.event_overflow_count.saturating_add(dropped);
 
+        let view = ComposedOdRef {
+            od: &self.od,
+            comm: &self.comm,
+            emcy: &self.emcy,
+            sync: &self.sync_cfg,
+            hb: &self.heartbeat,
+            identity: self.lss.identity(),
+            node_id: self.node_id,
+        };
         let mut out = Vec::<CanFrame, TPDO>::new();
-        self.tpdo.on_sync(&self.od, &mut out);
+        self.tpdo.on_sync(&self.comm, self.node_id, &view, &mut out);
         for f in &out {
             if transport.transmit(f).is_err() {
                 let _ = self.pending_sync_tpdo.push(*f);
@@ -1475,9 +1260,14 @@ impl<
 
     fn process_rpdo_frame(&mut self, frame: &CanFrame, now: u64) {
         if self.nmt.state() == NmtState::Operational {
-            let (_, dropped) =
-                self.rpdo
-                    .process_with_drop_count(frame, &mut self.od, &mut self.event_queue, now);
+            let (_, dropped) = self.rpdo.process_with_drop_count(
+                &self.comm,
+                self.node_id,
+                frame,
+                &mut self.od,
+                &mut self.event_queue,
+                now,
+            );
             self.event_overflow_count = self.event_overflow_count.saturating_add(dropped);
         }
     }
@@ -1487,21 +1277,15 @@ impl<
         frame: &CanFrame,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         now: u64,
+        hooks: &mut impl NodeHooks<OD>,
     ) {
-        // Additional SDO servers (0x1201+) match by their configured rx COB-ID,
-        // which is arbitrary and need not fall in the default SDO request range.
-        // Check them first; the default server is handled in the parse below.
         for i in 0..SDO {
-            if self.extra_sdo_rx[i] == frame.raw_id() {
+            if self.extra_sdo_rx(i) == frame.raw_id() {
                 self.handle_sdo_request(SdoServerSel::Extra(i), frame, transport, now);
                 return;
             }
         }
 
-        // SYNC, on the OD 0x1005 COB-ID — configurable, so it cannot be left
-        // to the pre-defined-connection-set parse below. The COB-ID is
-        // node-owned: a frame on it is never offered to another service, even
-        // when it is malformed and `process` rejects it.
         if self.sync.cob_id() == Some(frame.raw_id()) {
             if self.sync.process(frame).is_some() {
                 self.handle_sync(transport, now);
@@ -1509,27 +1293,23 @@ impl<
             return;
         }
 
-        // The remaining protocols also route by their exact configured/fixed
-        // COB-IDs. Do not use `CobId::parse()` here: its PDO classification is
-        // only a pre-defined-connection-set heuristic and custom PDOs may live
-        // anywhere in the 11-bit ID space.
         if frame.raw_id() == CobId::nmt().raw() {
             if frame.raw_dlc() == 2 {
                 let data = frame.data();
                 if let Some(cmd) = NmtCommand::from_byte(data[0]) {
                     let transition = self.nmt.process_command(cmd, data[1], self.node_id);
                     match transition {
-                        NmtTransition::ResetApplication => self.apply_reset(ResetType::Application),
+                        NmtTransition::ResetApplication => {
+                            self.apply_reset(ResetCause::Application, hooks)
+                        }
                         NmtTransition::ResetCommunication => {
-                            self.apply_reset(ResetType::Communication)
+                            self.apply_reset(ResetCause::Communication, hooks)
                         }
                         NmtTransition::StateChanged
                             if self.nmt.state() != NmtState::Operational =>
                         {
                             self.leave_operational();
                             if self.nmt.state() == NmtState::Stopped {
-                                // Cancel before draining the next frame: Stop
-                                // and Start can arrive in this same RX batch.
                                 self.abort_all_sdo_transfers();
                             }
                         }
@@ -1546,7 +1326,9 @@ impl<
         }
 
         if frame.raw_id() == crate::lss::LSS_REQUEST_COB {
-            if let Some(resp) = self.lss.process(frame) {
+            if let Some(resp) = self.lss.process_with_validator(frame, |candidate| {
+                validate_lss_candidate_node_id::<OD>(candidate, MAX_HEARTBEAT_MONITORS)
+            }) {
                 let _ = transport.transmit(&resp);
             }
             return;
@@ -1562,8 +1344,6 @@ impl<
         };
         if let Some(monitor) = heartbeat_monitor {
             let mut events = HeartbeatEventBuf::new();
-            // The exact COB-ID lookup makes the supplied node tautologically
-            // the monitor's own remote node.
             let remote = monitor.node_id();
             monitor.process(remote, frame.data()[0], now, &mut events);
             for evt in events {
@@ -1576,16 +1356,11 @@ impl<
             return;
         }
 
-        // The RPDO engine performs the authoritative exact-COB-ID match,
-        // including custom IDs outside every predefined PDO range.
         self.process_rpdo_frame(frame, now);
     }
 }
 
 /// RAII guard for mutable OD access with automatic change detection.
-///
-/// On drop, compares the mapped payload of each event-driven TPDO with its
-/// original payload and latches an event for each changed PDO.
 pub struct OdGuard<
     'a,
     OD: ObjectDictionary,
@@ -1634,9 +1409,18 @@ impl<
 > Drop for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     fn drop(&mut self) {
+        let node_id = self.node.node_id;
         for (slot, previous) in self.snapshot.iter().enumerate() {
-            if self.node.tpdo.event_payload(slot, &self.node.od) != *previous {
-                self.node.tpdo.latch_slot_event(slot);
+            let current = {
+                let view = self.node.composed_ref();
+                self.node
+                    .tpdo
+                    .event_payload(&self.node.comm, node_id, slot, &view)
+            };
+            if current != *previous {
+                self.node
+                    .tpdo
+                    .latch_slot_event(&self.node.comm, node_id, slot);
             }
         }
     }
@@ -1740,39 +1524,34 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comm::{
+        CobIdSource, CommDefaults, FixedCommStorage, MappingKindDefault, PdoDefault,
+        SdoServerParams,
+    };
     use crate::datatypes::DataType;
+    use crate::hooks::{NodeHooks, ResetCause, ResetCtx, ResetError};
     use crate::lss::LssIdentity;
     use crate::od::*;
-    use crate::pdo::{PdoMapping, PDO_MAX_MAPPINGS};
+    use crate::pdo::PdoMapping;
     use crate::transport::MailboxTransport;
 
     struct MinimalOd {
         device_type: u32,
-        error_reg: u8,
     }
 
-    static MINIMAL_META: &[OdEntryMeta] = &[
-        OdEntryMeta {
-            index: 0x1000,
-            subindex: 0,
-            data_type: DataType::U32,
-            access: AccessType::Ro,
-            pdo_mappable: false,
-            name: "device_type",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1001,
-            subindex: 0,
-            data_type: DataType::U8,
-            access: AccessType::Ro,
-            pdo_mappable: false,
-            name: "error_register",
-            max_size: None,
-        },
-    ];
+    static MINIMAL_META: &[OdEntryMeta] = &[OdEntryMeta {
+        index: 0x1000,
+        subindex: 0,
+        data_type: DataType::U32,
+        access: AccessType::Ro,
+        pdo_mappable: false,
+        name: "device_type",
+        max_size: None,
+    }];
 
     impl ObjectDictionary for MinimalOd {
+        type Comm = FixedCommStorage<0, 0, 0, 0, 0>;
+
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             MINIMAL_META
                 .iter()
@@ -1783,10 +1562,6 @@ mod tests {
                 (0x1000, 0) => {
                     buf[..4].copy_from_slice(&self.device_type.to_le_bytes());
                     Ok(4)
-                }
-                (0x1001, 0) => {
-                    buf[0] = self.error_reg;
-                    Ok(1)
                 }
                 _ => Err(OdError::NotFound),
             }
@@ -1808,24 +1583,18 @@ mod tests {
 
     #[test]
     fn node_boots_and_sends_heartbeat() {
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 100,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = MinimalOd {
-            device_type: 0x191,
-            error_reg: 0,
-        };
-        let mut node: Node<MinimalOd, 1, 1> = Node::new(config, od);
+        let od = MinimalOd { device_type: 0x191 };
+        let mut node: Node<MinimalOd, 0, 0> = Node::new(config, od);
         let mut transport = MailboxTransport::<16, 16>::new();
 
         // First process: should send boot heartbeat
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
 
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.raw_id(), 0x701); // heartbeat for node 1
@@ -1837,29 +1606,27 @@ mod tests {
     #[test]
     fn boot_waits_for_transmit_acceptance() {
         use embedded_can::nb::Can;
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 100,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = MinimalOd {
-            device_type: 0x191,
-            error_reg: 0,
-        };
-        let mut node: Node<MinimalOd, 1, 1> = Node::new(config, od);
+        let od = MinimalOd { device_type: 0x191 };
+        let mut node: Node<MinimalOd, 0, 0> = Node::new(config, od);
         let mut transport = MailboxTransport::<1, 16>::new();
         let filler = CanFrame::new(0x123, &[]).unwrap();
         transport.transmit(&filler).unwrap();
 
-        node.process(&mut transport, &TestClock(0));
-        assert_eq!(node.state(), NmtState::Initializing, "boot-up frame was refused");
+        node.process(&mut transport, &TestClock(0), &mut ());
+        assert_eq!(
+            node.state(),
+            NmtState::Initializing,
+            "boot-up frame was refused"
+        );
 
         assert_eq!(transport.next_to_transmit().unwrap().raw_id(), 0x123);
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         let boot = transport.next_to_transmit().expect("boot-up frame retried");
         assert_eq!((boot.raw_id(), boot.data()), (0x701, &[0x00][..]));
         assert_eq!(node.state(), NmtState::PreOperational);
@@ -1867,36 +1634,30 @@ mod tests {
 
     #[test]
     fn node_responds_to_nmt_and_sdo() {
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0, // disabled for this test
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = MinimalOd {
-            device_type: 0x191,
-            error_reg: 0,
-        };
-        let mut node: Node<MinimalOd, 1, 1> = Node::new(config, od);
+        let od = MinimalOd { device_type: 0x191 };
+        let mut node: Node<MinimalOd, 0, 0> = Node::new(config, od);
         let mut transport = MailboxTransport::<16, 16>::new();
 
         // Boot
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         let _ = transport.next_to_transmit(); // drain boot heartbeat
 
         // Send NMT start
         let nmt_frame = CanFrame::new(0x000, &[0x01, 0x01]).unwrap(); // Start node 1
         transport.store_received(nmt_frame).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
         assert_eq!(node.state(), NmtState::Operational);
 
         // Send SDO upload request for 0x1000:0
         let sdo_req = CanFrame::new(0x601, &[0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0]).unwrap();
         transport.store_received(sdo_req).unwrap();
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut ());
 
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.raw_id(), 0x581); // SDO response from node 1
@@ -1953,7 +1714,63 @@ mod tests {
         },
     ];
 
+    static EVENT_TPDO_MAPPINGS: &[PdoMapping] = &[PdoMapping {
+        index: 0x6000,
+        subindex: 1,
+        bit_length: 8,
+    }];
+    static EVENT_RPDO_MAPPINGS: &[PdoMapping] = &[
+        PdoMapping {
+            index: 0x6200,
+            subindex: 1,
+            bit_length: 8,
+        },
+        PdoMapping {
+            index: 0x6200,
+            subindex: 2,
+            bit_length: 8,
+        },
+    ];
+    static EVENT_TPDOS: &[PdoDefault] = &[PdoDefault {
+        number: PdoNumber::of::<1>(),
+        comm: crate::comm::PdoComm {
+            cob: CobIdSource::NodeRelative {
+                base: 0x180,
+                flags: 0,
+            },
+            transmission_type: crate::pdo::TransmissionType::EventDriven,
+            inhibit_100us: 0,
+            timer_ms: 0,
+            sync_start: 0,
+        },
+        mapping: EVENT_TPDO_MAPPINGS,
+        kind: MappingKindDefault::Mutable { max: 8 },
+    }];
+    static EVENT_RPDOS: &[PdoDefault] = &[PdoDefault {
+        number: PdoNumber::of::<1>(),
+        comm: crate::comm::PdoComm {
+            cob: CobIdSource::NodeRelative {
+                base: 0x200,
+                flags: 0,
+            },
+            transmission_type: crate::pdo::TransmissionType::EventDriven,
+            inhibit_100us: 0,
+            timer_ms: 0,
+            sync_start: 0,
+        },
+        mapping: EVENT_RPDO_MAPPINGS,
+        kind: MappingKindDefault::Mutable { max: 8 },
+    }];
+
     impl ObjectDictionary for EventTestOd {
+        type Comm = FixedCommStorage<1, 1, 0, 0, 8>;
+
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            tpdos: EVENT_TPDOS,
+            rpdos: EVENT_RPDOS,
+            ..CommDefaults::EMPTY
+        };
+
         fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
             EVENT_TEST_META
                 .iter()
@@ -1999,53 +1816,16 @@ mod tests {
     }
 
     fn make_event_node() -> (Node<EventTestOd, 1, 1>, MailboxTransport<32, 32>) {
-        let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 2,
-                bit_length: 8,
-            })
-            .unwrap();
+        make_event_node_with_hooks(&mut ())
+    }
 
-        let mut tpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        tpdo_mappings
-            .push(PdoMapping {
-                index: 0x6000,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
+    fn make_event_node_with_hooks(
+        hooks: &mut impl NodeHooks<EventTestOd>,
+    ) -> (Node<EventTestOd, 1, 1>, MailboxTransport<32, 32>) {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: 255,
-                inhibit_time_100us: 0,
-                event_timer_ms: 0, // no timer, only dirty-triggered
-                mappings: tpdo_mappings,
-                enabled: true,
-            }],
-            rpdo: [RpdoConfig {
-                od_number: 0,
-                cob_id: 0x201,
-                transmission_type: 255,
-                deadline_ms: 0,
-                mappings: rpdo_mappings,
-                enabled: true,
-            }],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
         let od = EventTestOd {
@@ -2058,12 +1838,22 @@ mod tests {
         let mut transport = MailboxTransport::<32, 32>::new();
 
         // Boot + auto-start
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), hooks);
         // Drain boot heartbeat
         while transport.next_to_transmit().is_some() {}
         assert_eq!(node.state(), NmtState::Operational);
 
         (node, transport)
+    }
+
+    struct FnHooks<F>(F);
+    impl<OD, F> NodeHooks<OD> for FnHooks<F>
+    where
+        F: FnMut(ResetCause, &mut ResetCtx<'_, OD>) -> Result<(), ResetError>,
+    {
+        fn on_reset(&mut self, cause: ResetCause, ctx: &mut ResetCtx<'_, OD>) -> Result<(), ResetError> {
+            (self.0)(cause, ctx)
+        }
     }
 
     #[test]
@@ -2077,14 +1867,15 @@ mod tests {
         transport
             .store_received(NmtCommand::ResetCommunication.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         assert_eq!(node.take_reset_event(), Some(ResetType::Communication));
         assert_eq!(node.error_register(), register);
-        node.process(&mut transport, &TestClock(2_000));
+        node.process(&mut transport, &TestClock(2_000), &mut ());
         assert_eq!(transport.next_to_transmit().unwrap().raw_id(), 0x701);
         assert!(transport.next_to_transmit().is_none());
 
         node.request_reset(ResetType::Application);
+        node.process(&mut transport, &TestClock(3_000), &mut ());
         assert_eq!(node.take_reset_event(), Some(ResetType::Application));
         assert_eq!(node.error_register(), 0);
     }
@@ -2097,7 +1888,7 @@ mod tests {
         let sdo_req =
             CanFrame::new(0x601, &[0x2F, 0x00, 0x62, 0x01, 0x42, 0x00, 0x00, 0x00]).unwrap();
         transport.store_received(sdo_req).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         let evt = node.next_event().unwrap();
         assert_eq!(evt.index, 0x6200);
@@ -2113,7 +1904,7 @@ mod tests {
         // Send RPDO frame with two mapped bytes
         let rpdo_frame = CanFrame::new(0x201, &[0xAA, 0xBB]).unwrap();
         transport.store_received(rpdo_frame).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         let evt1 = node.next_event().unwrap();
         assert_eq!(evt1.index, 0x6200);
@@ -2132,15 +1923,16 @@ mod tests {
 
     #[test]
     fn custom_rpdo_cob_id_outside_predefined_ranges_is_dispatched() {
-        let (mut node, mut transport) = make_event_node();
-        node.rpdo_engine_mut()
-            .config_mut(PdoNumber::of::<1>())
-            .unwrap()
-            .cob_id = 0x123;
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 1, &0x8000_0201u32.to_le_bytes())?;
+            ctx.write_local(0x1400, 1, &0x0000_0123u32.to_le_bytes())?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         let rpdo_frame = CanFrame::new(0x123, &[0xAA, 0xBB]).unwrap();
         transport.store_received(rpdo_frame).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
 
         assert_eq!(node.od().output1, 0xAA);
         assert_eq!(node.od().output2, 0xBB);
@@ -2148,98 +1940,74 @@ mod tests {
 
     #[test]
     fn custom_rpdo_in_an_unmonitored_heartbeat_range_is_dispatched() {
-        let (mut node, mut transport) = make_event_node();
-        node.rpdo_engine_mut()
-            .config_mut(PdoNumber::of::<1>())
-            .unwrap()
-            .cob_id = 0x712;
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 1, &0x8000_0201u32.to_le_bytes())?;
+            ctx.write_local(0x1400, 1, &0x0000_0712u32.to_le_bytes())?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         let rpdo_frame = CanFrame::new(0x712, &[0xAA, 0xBB]).unwrap();
         transport.store_received(rpdo_frame).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
 
         assert_eq!(node.od().output1, 0xAA);
         assert_eq!(node.od().output2, 0xBB);
     }
 
     fn make_deadline_node() -> (Node<EventTestOd, 1, 1>, MailboxTransport<32, 32>) {
-        let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
-            node_id: NodeId::new(1).unwrap(),
-            heartbeat_interval_ms: 0,
-            auto_start: true,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig {
-                od_number: 0,
-                cob_id: 0x201,
-                transmission_type: 255,
-                deadline_ms: 100,
-                mappings: rpdo_mappings,
-                enabled: true,
-            }],
-            sdo_servers: [],
-            identity: LssIdentity::default(),
-        };
-        let od = EventTestOd {
-            device_type: 0x191,
-            output1: 0,
-            output2: 0,
-            input1: 0,
-        };
-        let mut node: Node<EventTestOd, 1, 1> = Node::new(config, od);
-        let mut transport = MailboxTransport::<32, 32>::new();
-        node.process(&mut transport, &TestClock(0));
-        while transport.next_to_transmit().is_some() {}
-        assert_eq!(node.state(), NmtState::Operational);
-        (node, transport)
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 5, &100u16.to_le_bytes())?;
+            ctx.write_local(0x1400, 1, &0x8000_0201u32.to_le_bytes())?;
+            ctx.write_local(0x1600, 0, &[0])?;
+            ctx.write_local(0x1600, 0, &[1])?;
+            ctx.write_local(0x1400, 1, &0x0000_0201u32.to_le_bytes())?;
+            Ok(())
+        });
+        make_event_node_with_hooks(&mut hooks)
     }
 
     #[test]
     fn placeholder_pdos_not_addressable_and_unresolved_cob_id_is_none() {
-        let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 2> {
+        struct PlaceholderOd;
+        static ONE_RPDO: &[PdoDefault] = &[PdoDefault {
+            number: PdoNumber::of::<1>(),
+            comm: crate::comm::PdoComm {
+                cob: CobIdSource::Absolute(0x201),
+                transmission_type: crate::pdo::TransmissionType::EventDriven,
+                inhibit_100us: 0,
+                timer_ms: 0,
+                sync_start: 0,
+            },
+            mapping: &[],
+            kind: MappingKindDefault::Immutable,
+        }];
+        impl ObjectDictionary for PlaceholderOd {
+            type Comm = FixedCommStorage<1, 2, 0, 0, 8>;
+            const COMM_DEFAULTS: CommDefaults = CommDefaults {
+                rpdos: ONE_RPDO,
+                ..CommDefaults::EMPTY
+            };
+            fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> {
+                None
+            }
+            fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> {
+                Err(OdError::NotFound)
+            }
+            fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> {
+                Err(OdError::NotFound)
+            }
+            fn sub_count(&self, _: u16) -> Option<u8> {
+                None
+            }
+        }
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: false,
-            // TPDO slot is a pure placeholder; RPDO slot 1 too.
-            tpdo: [TpdoConfig::default()],
-            rpdo: [
-                RpdoConfig {
-                    od_number: 0,
-                    cob_id: 0x201,
-                    transmission_type: 255,
-                    deadline_ms: 0,
-                    mappings: rpdo_mappings,
-                    enabled: true,
-                },
-                RpdoConfig::default(),
-            ],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = EventTestOd {
-            device_type: 0x191,
-            output1: 0,
-            output2: 0,
-            input1: 0,
-        };
-        let node: Node<EventTestOd, 1, 2> = Node::new(config, od);
+        let node: Node<PlaceholderOd, 1, 2> = Node::new(config, PlaceholderOd);
 
         // Declared RPDO1 is addressable; the padding slot is not "RPDO2".
         assert_eq!(node.rpdo_cob_id(PdoNumber::of::<1>()).unwrap().raw(), 0x201);
@@ -2253,22 +2021,17 @@ mod tests {
     fn rpdo_deadline_initially_expired_without_events() {
         let (mut node, mut transport) = make_deadline_node();
 
-        // Immediately after going Operational, before any reception: the
-        // level flag reads true (no in-deadline data exists), but no event
-        // is queued — the edge channel arms on first reception.
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert!(node.next_event().is_none());
 
-        // Still true and still event-free after arbitrary silence.
-        node.process(&mut transport, &TestClock(60_000_000));
+        node.process(&mut transport, &TestClock(60_000_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert!(node.next_event().is_none());
 
-        // First reception clears the flag.
         transport
             .store_received(CanFrame::new(0x201, &[0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(60_010_000));
+        node.process(&mut transport, &TestClock(60_010_000), &mut ());
         assert!(!node.rpdo_deadline_expired(PdoNumber::of::<1>()));
     }
 
@@ -2276,22 +2039,19 @@ mod tests {
     fn rpdo_deadline_fires_event_and_flag_after_silence() {
         let (mut node, mut transport) = make_deadline_node();
 
-        // Silence before the first reception: level flag up, no events.
-        node.process(&mut transport, &TestClock(10_000_000));
+        node.process(&mut transport, &TestClock(10_000_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert!(node.next_event().is_none());
 
-        // First reception arms monitoring and clears the flag.
         transport
             .store_received(CanFrame::new(0x201, &[0x55]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000_000));
+        node.process(&mut transport, &TestClock(10_000_000), &mut ());
         assert!(!node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         let evt = node.next_event().unwrap();
         assert_eq!(evt.source, OdEventSource::Rpdo);
 
-        // 150 ms of silence > 100 ms deadline: flag + one event, value kept.
-        node.process(&mut transport, &TestClock(10_150_000));
+        node.process(&mut transport, &TestClock(10_150_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert_eq!(node.od().output1, 0x55);
         let evt = node.next_event().unwrap();
@@ -2299,20 +2059,18 @@ mod tests {
         assert_eq!(evt.subindex, 0);
         assert_eq!(evt.source, OdEventSource::RpdoDeadline);
 
-        // Edge-triggered: continued silence produces no further events.
-        node.process(&mut transport, &TestClock(10_300_000));
+        node.process(&mut transport, &TestClock(10_300_000), &mut ());
         assert!(node.next_event().is_none());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
 
-        // Reception clears the flag and re-arms; a second silence fires again.
         transport
             .store_received(CanFrame::new(0x201, &[0x66]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_400_000));
+        node.process(&mut transport, &TestClock(10_400_000), &mut ());
         assert!(!node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert_eq!(node.next_event().unwrap().source, OdEventSource::Rpdo);
 
-        node.process(&mut transport, &TestClock(10_600_000));
+        node.process(&mut transport, &TestClock(10_600_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert_eq!(
             node.next_event().unwrap().source,
@@ -2324,97 +2082,103 @@ mod tests {
     fn rpdo_deadline_cleared_when_leaving_operational() {
         let (mut node, mut transport) = make_deadline_node();
 
-        // Arm monitoring.
         transport
             .store_received(CanFrame::new(0x201, &[0x77]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while node.next_event().is_some() {}
 
-        // NMT Enter Pre-Operational: PDO traffic legitimately stops. The
-        // edge state is discarded; the level flag returns to "no fresh data".
         transport
             .store_received(CanFrame::new(0x000, &[0x80, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut ());
         assert_eq!(node.state(), NmtState::PreOperational);
 
-        // Long silence outside Operational: flag up, but no expiry events.
-        node.process(&mut transport, &TestClock(10_000_000));
+        node.process(&mut transport, &TestClock(10_000_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert!(node.next_event().is_none());
 
-        // Back to Operational: edge channel stays disarmed (no events) until
-        // the next frame; the level flag stays up meanwhile.
         transport
             .store_received(CanFrame::new(0x000, &[0x01, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_050_000));
+        node.process(&mut transport, &TestClock(10_050_000), &mut ());
         assert_eq!(node.state(), NmtState::Operational);
-        node.process(&mut transport, &TestClock(20_000_000));
+        node.process(&mut transport, &TestClock(20_000_000), &mut ());
         assert!(node.rpdo_deadline_expired(PdoNumber::of::<1>()));
         assert!(node.next_event().is_none());
 
-        // A frame restores freshness.
         transport
             .store_received(CanFrame::new(0x201, &[0x78]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(20_010_000));
+        node.process(&mut transport, &TestClock(20_010_000), &mut ());
         assert!(!node.rpdo_deadline_expired(PdoNumber::of::<1>()));
     }
 
     #[test]
     fn rpdo_deadline_event_index_does_not_truncate_slots_above_255() {
-        let mut rpdo: [RpdoConfig; 257] = core::array::from_fn(|_| RpdoConfig::default());
+        struct Rpdo257Od(EventTestOd);
+        static RPDO_257_MAP: &[PdoMapping] = &[PdoMapping {
+            index: 0x6200,
+            subindex: 1,
+            bit_length: 8,
+        }];
+        static RPDO_257_LIST: &[PdoDefault] = &[PdoDefault {
+            number: PdoNumber::of::<257>(),
+            comm: crate::comm::PdoComm {
+                cob: CobIdSource::Absolute(0x201),
+                transmission_type: crate::pdo::TransmissionType::EventDriven,
+                inhibit_100us: 0,
+                timer_ms: 100,
+                sync_start: 0,
+            },
+            mapping: RPDO_257_MAP,
+            kind: MappingKindDefault::Immutable,
+        }];
+        impl ObjectDictionary for Rpdo257Od {
+            type Comm = FixedCommStorage<0, 1, 0, 0, 1>;
+            const COMM_DEFAULTS: CommDefaults = CommDefaults {
+                rpdos: RPDO_257_LIST,
+                ..CommDefaults::EMPTY
+            };
+            fn lookup(&self, i: u16, s: u8) -> Option<&'static OdEntryMeta> {
+                self.0.lookup(i, s)
+            }
+            fn read(&self, i: u16, s: u8, b: &mut [u8]) -> Result<usize, OdError> {
+                self.0.read(i, s, b)
+            }
+            fn write(&mut self, i: u16, s: u8, d: &[u8]) -> Result<(), OdError> {
+                self.0.write(i, s, d)
+            }
+            fn sub_count(&self, i: u16) -> Option<u8> {
+                self.0.sub_count(i)
+            }
+        }
 
-        let mut mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        // Slot 256 is RPDO257, whose comm parameter index is 0x1500.
-        rpdo[256] = RpdoConfig {
-            od_number: 257,
-            cob_id: 0x201,
-            transmission_type: 255,
-            deadline_ms: 100,
-            mappings,
-            enabled: true,
-        };
-
-        let config = NodeConfig::<0, 257> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [],
-            rpdo,
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-
-        let od = EventTestOd {
+        let od = Rpdo257Od(EventTestOd {
             device_type: 0x191,
             output1: 0,
             output2: 0,
             input1: 0,
-        };
-        let mut node: Node<EventTestOd, 0, 257> = Node::new(config, od);
+        });
+        let mut node: Node<Rpdo257Od, 0, 1> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
         transport
             .store_received(CanFrame::new(0x201, &[0x55]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         while node.next_event().is_some() {}
 
-        node.process(&mut transport, &TestClock(102_000));
+        node.process(&mut transport, &TestClock(102_000), &mut ());
 
         let evt = node.next_event().unwrap();
         assert_eq!(evt.source, OdEventSource::RpdoDeadline);
@@ -2424,37 +2188,10 @@ mod tests {
 
     #[test]
     fn event_queue_overflow_drops_oldest() {
-        // Use a tiny queue of size 2
-        let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 2,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig {
-                od_number: 0,
-                cob_id: 0x201,
-                transmission_type: 255,
-                deadline_ms: 0,
-                mappings: rpdo_mappings,
-                enabled: true,
-            }],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
         let od = EventTestOd {
@@ -2467,19 +2204,16 @@ mod tests {
         let mut node: Node<EventTestOd, 1, 1, 0, 2> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
-        // RPDO with 2 mappings fills the queue
         let rpdo_frame = CanFrame::new(0x201, &[0x11, 0x22]).unwrap();
         transport.store_received(rpdo_frame).unwrap();
-        // SDO write will try to push a 3rd event, dropping the oldest
         let sdo_req =
             CanFrame::new(0x601, &[0x2F, 0x00, 0x62, 0x01, 0x33, 0x00, 0x00, 0x00]).unwrap();
         transport.store_received(sdo_req).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
-        // Oldest (0x6200:1 RPDO) should have been dropped
         let evt1 = node.next_event().unwrap();
         assert_eq!(evt1.index, 0x6200);
         assert_eq!(evt1.subindex, 2);
@@ -2495,36 +2229,10 @@ mod tests {
 
     #[test]
     fn event_queue_drop_count_includes_drops_inside_multi_mapping_rpdo() {
-        let mut rpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-        rpdo_mappings
-            .push(PdoMapping {
-                index: 0x6200,
-                subindex: 2,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig {
-                od_number: 0,
-                cob_id: 0x201,
-                transmission_type: 255,
-                deadline_ms: 0,
-                mappings: rpdo_mappings,
-                enabled: true,
-            }],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
         let od = EventTestOd {
@@ -2536,21 +2244,19 @@ mod tests {
         let mut node: Node<EventTestOd, 1, 1, 0, 1> = Node::new(config, od);
         let mut transport = MailboxTransport::<32, 32>::new();
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
         let rpdo_frame = CanFrame::new(0x201, &[0x11, 0x22]).unwrap();
         transport.store_received(rpdo_frame).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         assert_eq!(node.events_dropped(), 1);
 
-        // A read-only SDO upload does not enqueue an OD event. It must not be
-        // counted as another drop merely because the queue remains full.
         transport
             .store_received(CanFrame::new(0x601, &[0x40, 0x00, 0x10, 0x00, 0, 0, 0, 0]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(2_000));
+        node.process(&mut transport, &TestClock(2_000), &mut ());
         assert_eq!(node.events_dropped(), 1);
     }
 
@@ -2559,13 +2265,13 @@ mod tests {
         let (mut node, mut transport) = make_event_node();
 
         // No TPDO should be sent without notification (event_timer_ms=0, no dirty)
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
         assert!(transport.next_to_transmit().is_none());
 
         // Update input and notify
         node.od_mut().input1 = 0x55;
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut ());
 
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.raw_id(), 0x181);
@@ -2574,121 +2280,58 @@ mod tests {
 
     #[test]
     fn notify_changed_respects_inhibit_time() {
-        let mut tpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        tpdo_mappings
-            .push(PdoMapping {
-                index: 0x6000,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
-            node_id: NodeId::new(1).unwrap(),
-            heartbeat_interval_ms: 0,
-            auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: 255,
-                inhibit_time_100us: 1000, // 100ms inhibit
-                event_timer_ms: 0,
-                mappings: tpdo_mappings,
-                enabled: true,
-            }],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
-            identity: LssIdentity::default(),
-        };
-        let od = EventTestOd {
-            device_type: 0x191,
-            output1: 0,
-            output2: 0,
-            input1: 0x10,
-        };
-        let mut node: Node<EventTestOd, 1, 1> = Node::new(config, od);
-        let mut transport = MailboxTransport::<32, 32>::new();
-
-        node.process(&mut transport, &TestClock(0));
-        while transport.next_to_transmit().is_some() {}
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1800, 1, &0x8000_0181u32.to_le_bytes())?;
+            ctx.write_local(0x1800, 3, &1000u16.to_le_bytes())?;
+            ctx.write_local(0x1800, 1, &0x0000_0181u32.to_le_bytes())?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         // The first notification transmits before the inhibit interval has elapsed.
         node.od_mut().input1 = 0x11;
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut hooks);
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.data()[0], 0x11);
 
         // Immediately after, within inhibit time, should not send
         node.od_mut().input1 = 0x22;
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(100_000)); // 50ms after last send
+        node.process(&mut transport, &TestClock(100_000), &mut hooks); // 50ms after last send
         assert!(transport.next_to_transmit().is_none());
 
         // The coalesced event samples the newest value when inhibit expires.
-        node.process(&mut transport, &TestClock(150_000));
+        node.process(&mut transport, &TestClock(150_000), &mut hooks);
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.data()[0], 0x22);
     }
 
     #[test]
     fn reset_discards_an_inhibited_event_driven_tpdo() {
-        let mut tpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        tpdo_mappings
-            .push(PdoMapping {
-                index: 0x6000,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
-
-        let config = NodeConfig::<1, 1> {
-            node_id: NodeId::new(1).unwrap(),
-            heartbeat_interval_ms: 0,
-            // auto_start re-enters Operational in the same process() call that
-            // performs the reset, so the "left Operational" discard path never
-            // runs. The reset itself has to clear the latch.
-            auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: 255,
-                inhibit_time_100us: 500, // 50ms inhibit
-                event_timer_ms: 0,
-                mappings: tpdo_mappings,
-                enabled: true,
-            }],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
-            identity: LssIdentity::default(),
-        };
-        let od = EventTestOd {
-            device_type: 0x191,
-            output1: 0,
-            output2: 0,
-            input1: 0,
-        };
-        let mut node: Node<EventTestOd, 1, 1> = Node::new(config, od);
-        let mut transport = MailboxTransport::<32, 32>::new();
-
-        node.process(&mut transport, &TestClock(0));
-        while transport.next_to_transmit().is_some() {}
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1800, 1, &0x8000_0181u32.to_le_bytes())?;
+            ctx.write_local(0x1800, 3, &500u16.to_le_bytes())?; // 50ms inhibit
+            ctx.write_local(0x1800, 1, &0x0000_0181u32.to_le_bytes())?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         node.od_mut().input1 = 0x11;
-        node.process(&mut transport, &TestClock(100_000));
+        node.process(&mut transport, &TestClock(100_000), &mut hooks);
         assert_eq!(transport.next_to_transmit().unwrap().data(), &[0x11]);
 
         // Second change inside the inhibit window: latched, not yet sent.
         node.od_mut().input1 = 0x22;
-        node.process(&mut transport, &TestClock(110_000));
+        node.process(&mut transport, &TestClock(110_000), &mut hooks);
         assert!(transport.next_to_transmit().is_none());
 
         node.request_reset(ResetType::Application);
-        node.process(&mut transport, &TestClock(120_000));
+        node.process(&mut transport, &TestClock(120_000), &mut hooks);
         while transport.next_to_transmit().is_some() {}
 
         // Well past the inhibit time, with no post-reset application change.
-        node.process(&mut transport, &TestClock(400_000));
+        node.process(&mut transport, &TestClock(400_000), &mut hooks);
         let leftover = transport.next_to_transmit();
         assert!(
             leftover.is_none(),
@@ -2704,7 +2347,7 @@ mod tests {
             let mut od = node.od_mut();
             od.input1 = 0x66;
         }
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
 
         let frame = transport.next_to_transmit().expect("latched TPDO event");
         assert_eq!(frame.raw_id(), 0x181);
@@ -2713,47 +2356,14 @@ mod tests {
 
     #[test]
     fn notify_changed_does_not_trigger_sync_tpdo() {
-        let mut tpdo_mappings = heapless::Vec::<PdoMapping, PDO_MAX_MAPPINGS>::new();
-        tpdo_mappings
-            .push(PdoMapping {
-                index: 0x6000,
-                subindex: 1,
-                bit_length: 8,
-            })
-            .unwrap();
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1800, 2, &[1])?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
-        let config = NodeConfig::<1, 1> {
-            node_id: NodeId::new(1).unwrap(),
-            heartbeat_interval_ms: 0,
-            auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: 1, // sync cyclic, NOT event-driven
-                inhibit_time_100us: 0,
-                event_timer_ms: 0,
-                mappings: tpdo_mappings,
-                enabled: true,
-            }],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
-            identity: LssIdentity::default(),
-        };
-        let od = EventTestOd {
-            device_type: 0x191,
-            output1: 0,
-            output2: 0,
-            input1: 0x42,
-        };
-        let mut node: Node<EventTestOd, 1, 1> = Node::new(config, od);
-        let mut transport = MailboxTransport::<32, 32>::new();
-
-        node.process(&mut transport, &TestClock(0));
-        while transport.next_to_transmit().is_some() {}
-
-        // notify_changed should NOT trigger a sync-type TPDO
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
         assert!(transport.next_to_transmit().is_none());
     }
 
@@ -2761,9 +2371,8 @@ mod tests {
     fn od_guard_auto_notifies_on_drop() {
         let (mut node, mut transport) = make_event_node();
 
-        // No explicit notify_changed — the guard does it on drop
         node.od_mut().input1 = 0x77;
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.raw_id(), 0x181);
@@ -2774,88 +2383,70 @@ mod tests {
     fn od_guard_batch_update() {
         let (mut node, mut transport) = make_event_node();
 
-        // Batch update: one snapshot, one diff
         {
             let mut od = node.od_mut();
             od.input1 = 0xAA;
-            // output1 is RPDO-mapped, not TPDO — shouldn't trigger
             od.output1 = 0xBB;
         }
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.data()[0], 0xAA);
-        // Only one TPDO sent (input1 changed)
         assert!(transport.next_to_transmit().is_none());
     }
 
     #[test]
     fn request_reset_reboots_node() {
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 100,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = MinimalOd {
-            device_type: 0x191,
-            error_reg: 0,
-        };
-        let mut node: Node<MinimalOd, 1, 1> = Node::new(config, od);
+        let od = MinimalOd { device_type: 0x191 };
+        let mut node: Node<MinimalOd, 0, 0> = Node::new(config, od);
         let mut transport = MailboxTransport::<16, 16>::new();
 
-        // Boot and go to PreOperational
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
         assert_eq!(node.state(), NmtState::PreOperational);
 
-        // Request reset — should go back to Initializing
         node.request_reset(ResetType::Application);
         assert_eq!(node.state(), NmtState::Initializing);
+
+        node.process(&mut transport, &TestClock(100_000), &mut ());
         assert_eq!(node.take_reset_event(), Some(ResetType::Application));
         assert_eq!(node.take_reset_event(), None);
-
-        // Next process() should re-boot (send boot heartbeat, transition to PreOp)
-        node.process(&mut transport, &TestClock(100_000));
         let frame = transport.next_to_transmit().unwrap();
         assert_eq!(frame.raw_id(), 0x701);
-        assert_eq!(frame.data()[0], 0x00); // boot heartbeat
+        assert_eq!(frame.data()[0], 0x00);
         assert_eq!(node.state(), NmtState::PreOperational);
     }
 
     #[test]
     fn nmt_reset_event_distinguishes_application_and_communication() {
-        let config = NodeConfig::<1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 100,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let od = MinimalOd {
-            device_type: 0x191,
-            error_reg: 0,
-        };
-        let mut node: Node<MinimalOd, 1, 1> = Node::new(config, od);
+        let od = MinimalOd { device_type: 0x191 };
+        let mut node: Node<MinimalOd, 0, 0> = Node::new(config, od);
         let mut transport = MailboxTransport::<16, 16>::new();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
         transport
             .store_received(NmtCommand::ResetCommunication.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(1));
+        node.process(&mut transport, &TestClock(1), &mut ());
         assert_eq!(node.take_reset_event(), Some(ResetType::Communication));
 
         transport
             .store_received(NmtCommand::ResetNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(2));
+        node.process(&mut transport, &TestClock(2), &mut ());
         assert_eq!(node.take_reset_event(), Some(ResetType::Application));
     }
 
@@ -2863,166 +2454,117 @@ mod tests {
     fn od_guard_no_change_no_notify() {
         let (mut node, mut transport) = make_event_node();
 
-        // Write the same value — no change, no TPDO
         node.od_mut().input1 = 0; // already 0
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
         assert!(transport.next_to_transmit().is_none());
     }
 
     // --- OD with 0x1017 producer + 0x1016 consumer entries ---
 
-    #[derive(Clone)]
-    struct HbOd {
+    #[derive(Clone, Default)]
+    struct HbOd;
+
+    impl ObjectDictionary for HbOd {
+        type Comm = FixedCommStorage<0, 0, 0, 3, 0>;
+
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            hb_producer: Some((100, AccessType::Rw)),
+            hb_consumer_access: Some(AccessType::Rw),
+            hb_consumers: &[0, 0, 0],
+            ..CommDefaults::EMPTY
+        };
+
+        fn lookup(&self, _index: u16, _subindex: u8) -> Option<&'static OdEntryMeta> {
+            None
+        }
+        fn read(&self, _index: u16, _subindex: u8, _buf: &mut [u8]) -> Result<usize, OdError> {
+            Err(OdError::NotFound)
+        }
+        fn write(&mut self, _index: u16, _subindex: u8, _data: &[u8]) -> Result<(), OdError> {
+            Err(OdError::NotFound)
+        }
+        fn sub_count(&self, _index: u16) -> Option<u8> {
+            None
+        }
+    }
+
+    struct HbWithDiagSdoOd;
+    static DIAG_HB_SDO: &[SdoServerParams] = &[SdoServerParams {
+        number: 2,
+        cob_rx: CobIdSource::Absolute(0x710),
+        cob_tx: CobIdSource::Absolute(0x711),
+    }];
+    impl ObjectDictionary for HbWithDiagSdoOd {
+        type Comm = FixedCommStorage<0, 0, 1, 3, 0>;
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            hb_producer: Some((0, AccessType::Rw)),
+            hb_consumer_access: Some(AccessType::Rw),
+            hb_consumers: &[0, 0, 0],
+            sdo_servers: DIAG_HB_SDO,
+            ..CommDefaults::EMPTY
+        };
+        fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> {
+            None
+        }
+        fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> {
+            Err(OdError::NotFound)
+        }
+        fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> {
+            Err(OdError::NotFound)
+        }
+        fn sub_count(&self, _: u16) -> Option<u8> {
+            None
+        }
+    }
+
+    struct WideHbOd;
+    impl ObjectDictionary for WideHbOd {
+        type Comm = FixedCommStorage<0, 0, 1, 9, 0>;
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            hb_consumer_access: Some(AccessType::Rw),
+            hb_consumers: &[0; 9],
+            sdo_servers: DIAG_HB_SDO,
+            ..CommDefaults::EMPTY
+        };
+        fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> {
+            None
+        }
+        fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> {
+            Err(OdError::NotFound)
+        }
+        fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> {
+            Err(OdError::NotFound)
+        }
+        fn sub_count(&self, _: u16) -> Option<u8> {
+            None
+        }
+    }
+
+    struct HbPlan {
         producer_time: u16,
         consumer: [u32; 3],
     }
 
-    static HB_META: &[OdEntryMeta] = &[
-        OdEntryMeta {
-            index: 0x1016,
-            subindex: 0,
-            data_type: DataType::U8,
-            access: AccessType::Ro,
-            pdo_mappable: false,
-            name: "consumer_heartbeat_count",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1016,
-            subindex: 1,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "consumer_heartbeat_1",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1016,
-            subindex: 2,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "consumer_heartbeat_2",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1016,
-            subindex: 3,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "consumer_heartbeat_3",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1017,
-            subindex: 0,
-            data_type: DataType::U16,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "producer_heartbeat_time",
-            max_size: None,
-        },
-    ];
-
-    impl ObjectDictionary for HbOd {
-        fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
-            HB_META
-                .iter()
-                .find(|e| e.index == index && e.subindex == subindex)
-        }
-        fn read(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError> {
-            match (index, subindex) {
-                (0x1017, 0) => {
-                    buf[..2].copy_from_slice(&self.producer_time.to_le_bytes());
-                    Ok(2)
+    impl NodeHooks<HbOd> for HbPlan {
+        fn on_reset(&mut self, _cause: ResetCause, ctx: &mut ResetCtx<'_, HbOd>) -> Result<(), ResetError> {
+            ctx.write_local(0x1017, 0, &self.producer_time.to_le_bytes())?;
+            for (i, &val) in self.consumer.iter().enumerate() {
+                if val != 0 {
+                    ctx.write_local(0x1016, (i + 1) as u8, &val.to_le_bytes())?;
                 }
-                (0x1016, 0) => {
-                    buf[0] = 3;
-                    Ok(1)
-                }
-                (0x1016, sub @ 1..=3) => {
-                    buf[..4].copy_from_slice(&self.consumer[(sub as usize) - 1].to_le_bytes());
-                    Ok(4)
-                }
-                _ => Err(OdError::NotFound),
             }
-        }
-        fn write(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), OdError> {
-            match (index, subindex) {
-                (0x1017, 0) if data.len() == 2 => {
-                    self.producer_time = u16::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1016, sub @ 1..=3) if data.len() == 4 => {
-                    self.consumer[(sub as usize) - 1] =
-                        u32::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1016 | 0x1017, _) => Err(OdError::DataTypeMismatch),
-                _ => Err(OdError::NotFound),
-            }
-        }
-        fn sub_count(&self, index: u16) -> Option<u8> {
-            match index {
-                0x1016 => Some(3),
-                _ => None,
-            }
+            Ok(())
         }
     }
 
-    #[derive(Clone)]
-    struct WideHbOd {
-        consumer: [u32; 9],
-    }
-
-    impl ObjectDictionary for WideHbOd {
-        fn lookup(&self, _index: u16, _subindex: u8) -> Option<&'static OdEntryMeta> {
-            None
-        }
-
-        fn read(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError> {
-            match (index, subindex) {
-                (0x1016, 0) => {
-                    buf[0] = 9;
-                    Ok(1)
-                }
-                (0x1016, sub @ 1..=9) => {
-                    buf[..4].copy_from_slice(&self.consumer[(sub as usize) - 1].to_le_bytes());
-                    Ok(4)
-                }
-                _ => Err(OdError::NotFound),
-            }
-        }
-
-        fn write(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), OdError> {
-            match (index, subindex) {
-                (0x1016, sub @ 1..=9) if data.len() == 4 => {
-                    self.consumer[(sub as usize) - 1] =
-                        u32::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1016, _) => Err(OdError::DataTypeMismatch),
-                _ => Err(OdError::NotFound),
-            }
-        }
-
-        fn sub_count(&self, index: u16) -> Option<u8> {
-            (index == 0x1016).then_some(9)
-        }
-    }
-
-    fn make_hb_node(od: HbOd) -> (Node<HbOd, 1, 1>, MailboxTransport<32, 32>) {
-        let config = NodeConfig::<1, 1> {
+    fn make_hb_node() -> (Node<HbOd, 0, 0>, MailboxTransport<32, 32>) {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 1000,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        (Node::new(config, od), MailboxTransport::<32, 32>::new())
+        (Node::new(config, HbOd), MailboxTransport::<32, 32>::new())
     }
 
     /// Drain transmitted frames, returning the heartbeat state bytes seen.
@@ -3038,71 +2580,64 @@ mod tests {
 
     #[test]
     fn producer_interval_from_od_wins_over_config() {
-        // NodeConfig says 1000ms, OD 0x1017 says 100ms — OD wins.
-        let (mut node, mut transport) = make_hb_node(HbOd {
-            producer_time: 100,
-            consumer: [0; 3],
-        });
+        // NodeConfig says 1000ms, OD COMM_DEFAULTS 0x1017 says 100ms — OD wins.
+        let (mut node, mut transport) = make_hb_node();
         assert_eq!(node.heartbeat_interval_ms(), 100);
 
-        node.process(&mut transport, &TestClock(0)); // boot frame
+        node.process(&mut transport, &TestClock(0), &mut ()); // boot frame
         assert_eq!(drain_heartbeats(&transport), &[0x00]);
 
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut ());
         assert!(drain_heartbeats(&transport).is_empty());
 
-        node.process(&mut transport, &TestClock(100_000));
+        node.process(&mut transport, &TestClock(100_000), &mut ());
         assert_eq!(drain_heartbeats(&transport), &[0x7F]);
     }
 
     #[test]
     fn sdo_write_1017_changes_cadence() {
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 1000,
             consumer: [0; 3],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
 
         // SDO expedited write: 0x1017:0 = 50ms
         let req = CanFrame::new(0x601, &[0x2B, 0x17, 0x10, 0x00, 50, 0, 0, 0]).unwrap();
         transport.store_received(req).unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.raw_id(), 0x581);
-        assert_eq!(resp.data()[0], 0x60); // download response, not abort
+        assert_eq!(resp.data()[0], 0x60);
         assert_eq!(node.heartbeat_interval_ms(), 50);
 
-        // Old 1000ms cadence no longer applies; the next heartbeat is due
-        // 50ms after the boot frame (last-sent timestamp), then every 50ms.
-        node.process(&mut transport, &TestClock(20_000));
+        node.process(&mut transport, &TestClock(20_000), &mut plan);
         assert!(drain_heartbeats(&transport).is_empty());
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut plan);
         assert_eq!(drain_heartbeats(&transport), &[0x7F]);
-        node.process(&mut transport, &TestClock(70_000));
+        node.process(&mut transport, &TestClock(70_000), &mut plan);
         assert!(drain_heartbeats(&transport).is_empty());
-        node.process(&mut transport, &TestClock(100_000));
+        node.process(&mut transport, &TestClock(100_000), &mut plan);
         assert_eq!(drain_heartbeats(&transport), &[0x7F]);
     }
 
     #[test]
     fn sdo_write_1017_zero_disables_producer() {
-        let (mut node, mut transport) = make_hb_node(HbOd {
-            producer_time: 100,
-            consumer: [0; 3],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        let (mut node, mut transport) = make_hb_node();
+        node.process(&mut transport, &TestClock(0), &mut ()); // boot
         while transport.next_to_transmit().is_some() {}
 
         let req = CanFrame::new(0x601, &[0x2B, 0x17, 0x10, 0x00, 0, 0, 0, 0]).unwrap();
         transport.store_received(req).unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut ());
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(node.heartbeat_interval_ms(), 0);
 
         for t in [100_000u64, 500_000, 5_000_000, 60_000_000] {
-            node.process(&mut transport, &TestClock(t));
+            node.process(&mut transport, &TestClock(t), &mut ());
             assert!(drain_heartbeats(&transport).is_empty());
         }
     }
@@ -3110,32 +2645,29 @@ mod tests {
     #[test]
     fn consumer_monitors_node_from_od() {
         let remote = NodeId::new(5).unwrap();
-        // Monitor node 5 with 200ms consumer time
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [(5 << 16) | 200, 0, 0],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
 
         assert_eq!(
             node.heartbeat_status(remote),
             HeartbeatMonitorState::Waiting
         );
-        // Nothing monitored for other nodes
         assert_eq!(
             node.heartbeat_status(NodeId::new(6).unwrap()),
             HeartbeatMonitorState::Disabled
         );
 
-        // Configured-but-silent node never times out (monitoring not started)
-        node.process(&mut transport, &TestClock(10_000_000));
+        node.process(&mut transport, &TestClock(10_000_000), &mut plan);
         assert!(node.next_heartbeat_event().is_none());
 
-        // First heartbeat starts monitoring
         let hb = CanFrame::new(0x705, &[0x05]).unwrap();
         transport.store_received(hb).unwrap();
-        node.process(&mut transport, &TestClock(10_100_000));
+        node.process(&mut transport, &TestClock(10_100_000), &mut plan);
         assert_eq!(
             node.next_heartbeat_event(),
             Some(HeartbeatEvent::Started {
@@ -3145,22 +2677,19 @@ mod tests {
         );
         assert!(node.heartbeat_status(remote).is_alive());
 
-        // 150ms later: still fresh
-        node.process(&mut transport, &TestClock(10_250_000));
+        node.process(&mut transport, &TestClock(10_250_000), &mut plan);
         assert!(node.next_heartbeat_event().is_none());
 
-        // 250ms after last heartbeat: timeout
-        node.process(&mut transport, &TestClock(10_350_000));
+        node.process(&mut transport, &TestClock(10_350_000), &mut plan);
         assert_eq!(
             node.next_heartbeat_event(),
             Some(HeartbeatEvent::Timeout { node: remote })
         );
         assert!(!node.heartbeat_status(remote).is_alive());
 
-        // Heartbeat resumes: recovery
         let hb = CanFrame::new(0x705, &[0x05]).unwrap();
         transport.store_received(hb).unwrap();
-        node.process(&mut transport, &TestClock(10_400_000));
+        node.process(&mut transport, &TestClock(10_400_000), &mut plan);
         assert_eq!(
             node.next_heartbeat_event(),
             Some(HeartbeatEvent::Recovered {
@@ -3174,25 +2703,25 @@ mod tests {
     #[test]
     fn consumer_configured_at_runtime_via_sdo() {
         let remote = NodeId::new(9).unwrap();
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [0; 3],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
         assert_eq!(
             node.heartbeat_status(remote),
             HeartbeatMonitorState::Disabled
         );
 
-        // 0x1016:1 = node 9, 100ms
         let value: u32 = (9 << 16) | 100;
         let mut req = [0x23, 0x16, 0x10, 0x01, 0, 0, 0, 0];
         req[4..8].copy_from_slice(&value.to_le_bytes());
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(
@@ -3200,11 +2729,10 @@ mod tests {
             HeartbeatMonitorState::Waiting
         );
 
-        // Boot-up frame also starts monitoring
         transport
             .store_received(CanFrame::new(0x709, &[0x00]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(20_000));
+        node.process(&mut transport, &TestClock(20_000), &mut plan);
         assert_eq!(
             node.next_heartbeat_event(),
             Some(HeartbeatEvent::Started {
@@ -3213,21 +2741,19 @@ mod tests {
             })
         );
 
-        // Rewriting the same value must not reset the running monitor
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(30_000));
+        node.process(&mut transport, &TestClock(30_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert!(node.heartbeat_status(remote).is_alive());
 
-        // Writing 0 disables the monitor
         let req0 = [0x23, 0x16, 0x10, 0x01, 0, 0, 0, 0];
         transport
             .store_received(CanFrame::new(0x601, &req0).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(40_000));
+        node.process(&mut transport, &TestClock(40_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(
@@ -3236,13 +2762,13 @@ mod tests {
         );
     }
 
-    /// Expect an SDO abort with the given code in response to a 0x1016 write.
     fn expect_1016_abort(value: u32, subindex: u8, existing: [u32; 3], code: u32) {
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: existing,
-        });
-        node.process(&mut transport, &TestClock(0));
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan);
         while transport.next_to_transmit().is_some() {}
 
         let mut req = [0x23, 0x16, 0x10, subindex, 0, 0, 0, 0];
@@ -3250,7 +2776,7 @@ mod tests {
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(
             resp.data()[0],
@@ -3265,73 +2791,46 @@ mod tests {
 
     #[test]
     fn invalid_1016_writes_abort() {
-        // Node id 0 with non-zero time
         expect_1016_abort(100, 1, [0; 3], 0x0609_0030);
-        // Node id > 127
         expect_1016_abort((200 << 16) | 100, 1, [0; 3], 0x0609_0030);
-        // Reserved bits set
         expect_1016_abort(0xFF00_0000 | (5 << 16) | 100, 1, [0; 3], 0x0609_0030);
-        // Reserved bits are rejected even on a disabled entry (time 0)
         expect_1016_abort(0x0100_0000, 1, [0; 3], 0x0609_0030);
-        // Same node monitored by another active entry
         expect_1016_abort((5 << 16) | 300, 2, [(5 << 16) | 200, 0, 0], 0x0604_0043);
     }
 
-    /// The runtime half of the COB-ID uniqueness invariant on the heartbeat
-    /// side: a consumer entry whose producer heartbeats on a COB-ID an SDO
-    /// server occupies is rejected. Those frames are dispatched to the SDO
-    /// server, so the monitor could never see them.
     #[test]
     fn consumer_entry_on_sdo_channel_cob_id_aborts() {
-        // Diagnostics channel parked in the heartbeat range: 0x710/0x711 are
-        // the heartbeat COB-IDs of nodes 16 and 17.
-        let config = NodeConfig::<1, 1, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: false,
-            tpdo: [TpdoConfig::default()],
-            rpdo: [RpdoConfig::default()],
-            sdo_servers: [SdoServerConfig {
-                number: 2,
-                cob_rx: 0x710,
-                cob_tx: 0x711,
-            }],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<HbOd, 1, 1, 1> = Node::new(
-            config,
-            HbOd {
-                producer_time: 0,
-                consumer: [0; 3],
-            },
-        );
+        let mut node: Node<HbWithDiagSdoOd, 0, 0, 1> = Node::new(config, HbWithDiagSdoOd);
         let mut transport = MailboxTransport::<32, 32>::new();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
-        let mut write_1016 = |node: &mut Node<HbOd, 1, 1, 1>, value: u32, at: u64| {
+        let mut write_1016 = |node: &mut Node<HbWithDiagSdoOd, 0, 0, 1>, value: u32, at: u64| {
             let mut req = [0x23, 0x16, 0x10, 0x01, 0, 0, 0, 0];
             req[4..8].copy_from_slice(&value.to_le_bytes());
             transport
                 .store_received(CanFrame::new(0x601, &req).unwrap())
                 .unwrap();
-            node.process(&mut transport, &TestClock(at));
+            node.process(&mut transport, &TestClock(at), &mut ());
             let resp = transport.next_to_transmit().unwrap();
             while transport.next_to_transmit().is_some() {}
             resp
         };
 
-        // Node 16 heartbeats on 0x710 = the diagnostics rx COB-ID.
         let resp = write_1016(&mut node, (16 << 16) | 100, 10_000);
         assert_eq!(resp.data()[0], 0x80, "abort");
         assert_eq!(
             u32::from_le_bytes(resp.data()[4..8].try_into().unwrap()),
             0x0604_0043
         );
-        // Node 17 heartbeats on 0x711 = the diagnostics tx COB-ID.
         let resp = write_1016(&mut node, (17 << 16) | 100, 20_000);
         assert_eq!(resp.data()[0], 0x80, "abort");
-        // Node 18 (0x712) is free — the guard is not a blanket ban.
         let resp = write_1016(&mut node, (18 << 16) | 100, 30_000);
         assert_eq!(resp.data()[0], 0x60, "download acknowledged");
         assert_eq!(
@@ -3342,38 +2841,30 @@ mod tests {
 
     #[test]
     fn unmonitored_consumer_entry_may_share_sdo_channel_cob_id() {
-        let config = NodeConfig::<0, 0, 1> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: false,
-            tpdo: [],
-            rpdo: [],
-            sdo_servers: [SdoServerConfig {
-                number: 2,
-                cob_rx: 0x710,
-                cob_tx: 0x711,
-            }],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<WideHbOd, 0, 0, 1> = Node::new(config, WideHbOd { consumer: [0; 9] });
+        let mut node: Node<WideHbOd, 0, 0, 1> = Node::new(config, WideHbOd);
         let mut transport = MailboxTransport::<32, 32>::new();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
 
-        // Subindex 9 is stored in the OD but lies beyond the node's eight
-        // HeartbeatMonitor slots. It therefore cannot create a dispatch
-        // collision even though node 16 heartbeats on the diagnostics rx ID.
         let value = (16u32 << 16) | 100;
         let mut req = [0x23, 0x16, 0x10, 0x09, 0, 0, 0, 0];
         req[4..8].copy_from_slice(&value.to_le_bytes());
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut ());
 
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60, "download acknowledged");
-        assert_eq!(node.od().consumer[8], value);
+        let mut buf = [0u8; 4];
+        node.read_local(0x1016, 9, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf), value);
         assert_eq!(
             node.heartbeat_status(NodeId::new(16).unwrap()),
             HeartbeatMonitorState::Disabled
@@ -3382,14 +2873,13 @@ mod tests {
 
     #[test]
     fn valid_1016_overwrite_of_same_slot_is_not_a_duplicate() {
-        // Changing the timeout of the entry that already monitors the node
-        // must be allowed (the duplicate check skips the written subindex).
         let remote = NodeId::new(5).unwrap();
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [(5 << 16) | 200, 0, 0],
-        });
-        node.process(&mut transport, &TestClock(0));
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan);
         while transport.next_to_transmit().is_some() {}
 
         let value: u32 = (5 << 16) | 500;
@@ -3398,7 +2888,7 @@ mod tests {
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(
@@ -3409,18 +2899,14 @@ mod tests {
 
     #[test]
     fn config_resync_survives_full_event_queue() {
-        // The runtime resync is signalled directly by the SDO server; a full
-        // OD event queue (default EVT_QUEUE = 16, oldest evicted on push)
-        // must not swallow a 0x1017 config change.
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 1000,
             consumer: [0; 3],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
 
-        // Fill the event queue past capacity without draining: 20 distinct
-        // writes to 0x1016:1 (rewriting the same slot is always valid).
         for i in 0..20u32 {
             let value: u32 = (9 << 16) | (100 + i);
             let mut req = [0x23, 0x16, 0x10, 0x01, 0, 0, 0, 0];
@@ -3428,15 +2914,14 @@ mod tests {
             transport
                 .store_received(CanFrame::new(0x601, &req).unwrap())
                 .unwrap();
-            node.process(&mut transport, &TestClock(1_000 + i as u64));
+            node.process(&mut transport, &TestClock(1_000 + i as u64), &mut plan);
             while transport.next_to_transmit().is_some() {}
         }
         assert!(node.events_dropped() > 0, "queue should have overflowed");
 
-        // Queue is full — the 0x1017 write must still reach the producer.
         let req = CanFrame::new(0x601, &[0x2B, 0x17, 0x10, 0x00, 77, 0, 0, 0]).unwrap();
         transport.store_received(req).unwrap();
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(node.heartbeat_interval_ms(), 77);
@@ -3444,33 +2929,30 @@ mod tests {
 
     #[test]
     fn local_reset_restarts_heartbeat_monitors() {
-        // SDO rewrites of an unchanged entry keep monitor state, but a local
-        // reset reinitializes: monitoring starts with the first heartbeat
-        // again.
         let remote = NodeId::new(5).unwrap();
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [(5 << 16) | 200, 0, 0],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
 
         transport
             .store_received(CanFrame::new(0x705, &[0x05]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         assert!(node.heartbeat_status(remote).is_alive());
 
         node.request_reset(ResetType::Communication);
+        node.process(&mut transport, &TestClock(20_000), &mut plan); // re-boot
+        while transport.next_to_transmit().is_some() {}
         assert_eq!(
             node.heartbeat_status(remote),
             HeartbeatMonitorState::Waiting
         );
 
-        // No stale timeout after the reset — the monitor is waiting again.
-        node.process(&mut transport, &TestClock(20_000)); // re-boot
-        while transport.next_to_transmit().is_some() {}
-        node.process(&mut transport, &TestClock(10_000_000));
+        node.process(&mut transport, &TestClock(10_000_000), &mut plan);
         while let Some(evt) = node.next_heartbeat_event() {
             assert!(
                 !matches!(evt, HeartbeatEvent::Timeout { .. }),
@@ -3480,22 +2962,6 @@ mod tests {
     }
 
     // ---- SYNC (0x1005 / 0x1006 / 0x1007 / 0x1019) ----
-
-    /// Sets a slot's transmission type in the engine, as an SDO write to the
-    /// comm parameter would.
-    fn set_rpdo_tx_type(node: &mut Node<EventTestOd, 1, 1>, tt: u8) {
-        node.rpdo_engine_mut()
-            .config_mut(PdoNumber::of::<1>())
-            .unwrap()
-            .transmission_type = tt;
-    }
-
-    fn set_tpdo_tx_type(node: &mut Node<EventTestOd, 1, 1>, tt: u8) {
-        node.tpdo_engine_mut()
-            .config_mut(PdoNumber::of::<1>())
-            .unwrap()
-            .transmission_type = tt;
-    }
 
     fn sync_frame() -> CanFrame {
         CanFrame::new(0x080, &[]).unwrap()
@@ -3517,63 +2983,62 @@ mod tests {
 
     #[test]
     fn synchronous_rpdo_reaches_the_od_only_on_sync() {
-        let (mut node, mut transport) = make_event_node();
-        set_rpdo_tx_type(&mut node, crate::pdo::engine::SYNC_CYCLIC_1);
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 2, &[crate::pdo::engine::SYNC_CYCLIC_1])?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         transport
             .store_received(CanFrame::new(0x201, &[0xAA, 0xBB]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
         assert_eq!(node.od().output1, 0, "committed before the SYNC");
         assert!(node.next_event().is_none(), "event fired before the commit");
 
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut hooks);
         assert_eq!(node.od().output1, 0xAA);
         assert_eq!(node.od().output2, 0xBB);
         assert_eq!(node.next_event().unwrap().source, OdEventSource::Rpdo);
     }
 
     #[test]
-    fn reset_keeps_pdo_mappings_when_the_od_has_no_mapping_records() {
+    fn reset_restores_default_pdo_mappings() {
         let (mut node, mut transport) = make_event_node();
-        let pdo = PdoNumber::of::<1>();
-        let tpdo_mapping_count = node.tpdo_engine().config(pdo).unwrap().mappings.len();
-        let rpdo_mapping_count = node.rpdo_engine().config(pdo).unwrap().mappings.len();
+        let mut buf = [0u8; 4];
+        node.read_local(0x1A00, 0, &mut buf).unwrap();
+        let tpdo_mapping_count = buf[0];
+        node.read_local(0x1600, 0, &mut buf).unwrap();
+        let rpdo_mapping_count = buf[0];
         assert!(tpdo_mapping_count > 0 && rpdo_mapping_count > 0);
         node.request_reset(ResetType::Communication);
-        node.process(&mut transport, &TestClock(1000));
-        assert_eq!(node.tpdo_engine().config(pdo).unwrap().mappings.len(), tpdo_mapping_count);
-        assert_eq!(node.rpdo_engine().config(pdo).unwrap().mappings.len(), rpdo_mapping_count);
+        node.process(&mut transport, &TestClock(1000), &mut ());
+        node.read_local(0x1A00, 0, &mut buf).unwrap();
+        assert_eq!(buf[0], tpdo_mapping_count);
+        node.read_local(0x1600, 0, &mut buf).unwrap();
+        assert_eq!(buf[0], rpdo_mapping_count);
     }
 
     #[test]
     fn sync_tpdo_samples_after_the_rpdo_commit() {
-        // A TPDO mapping the same entry an RPDO writes must report the
-        // post-SYNC value: buffered setpoints commit before TPDOs sample.
-        let (mut node, mut transport) = make_event_node();
-        set_rpdo_tx_type(&mut node, crate::pdo::engine::SYNC_CYCLIC_1);
-        set_tpdo_tx_type(&mut node, crate::pdo::engine::SYNC_CYCLIC_1);
-        {
-            let tpdo = node
-                .tpdo_engine_mut()
-                .config_mut(PdoNumber::of::<1>())
-                .unwrap();
-            tpdo.mappings.clear();
-            tpdo.mappings
-                .push(PdoMapping {
-                    index: 0x6200,
-                    subindex: 1,
-                    bit_length: 8,
-                })
-                .unwrap();
-        }
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 2, &[crate::pdo::engine::SYNC_CYCLIC_1])?;
+            ctx.write_local(0x1800, 2, &[crate::pdo::engine::SYNC_CYCLIC_1])?;
+            ctx.write_local(0x1800, 1, &0x8000_0181u32.to_le_bytes())?;
+            ctx.write_local(0x1A00, 0, &[0])?;
+            ctx.write_local(0x1A00, 1, &0x6200_0108u32.to_le_bytes())?;
+            ctx.write_local(0x1A00, 0, &[1])?;
+            ctx.write_local(0x1800, 1, &0x0000_0181u32.to_le_bytes())?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         transport
             .store_received(CanFrame::new(0x201, &[0x77, 0x00]).unwrap())
             .unwrap();
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
 
         let tpdos = drain_frames_with_id(&transport, 0x181);
         assert_eq!(tpdos.len(), 1);
@@ -3582,168 +3047,99 @@ mod tests {
 
     #[test]
     fn leaving_operational_discards_buffered_rpdo() {
-        let (mut node, mut transport) = make_event_node();
-        set_rpdo_tx_type(&mut node, crate::pdo::engine::SYNC_CYCLIC_1);
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1400, 2, &[crate::pdo::engine::SYNC_CYCLIC_1])?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         transport
             .store_received(CanFrame::new(0x201, &[0xAA, 0xBB]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
 
-        // NMT Enter Pre-Operational, then back to Operational.
         transport
             .store_received(CanFrame::new(0x000, &[0x80, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut hooks);
         assert_eq!(node.state(), NmtState::PreOperational);
         transport
             .store_received(CanFrame::new(0x000, &[0x01, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(3000));
+        node.process(&mut transport, &TestClock(3000), &mut hooks);
         assert_eq!(node.state(), NmtState::Operational);
 
-        // The pre-Pre-Op frame must not surface now.
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(4000));
+        node.process(&mut transport, &TestClock(4000), &mut hooks);
         assert_eq!(node.od().output1, 0);
     }
 
-    // An OD that declares the SYNC objects, so
-    // 0x1005/0x1006/0x1007/0x1019 are live.
-    #[derive(Clone)]
-    struct SyncOd {
-        device_type: u32,
+    // An OD that declares the SYNC objects (0x1005/0x1006/0x1007/0x1019) via COMM_DEFAULTS.
+    #[derive(Clone, Default)]
+    struct SyncOd;
+
+    impl ObjectDictionary for SyncOd {
+        type Comm = FixedCommStorage<0, 0, 0, 0, 0>;
+
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            sync_cob_id: Some((0x080, AccessType::Rw)),
+            sync_period_us: Some((0, AccessType::Rw)),
+            sync_window_us: Some((0, AccessType::Rw)),
+            sync_counter_overflow: Some((0, AccessType::Rw)),
+            ..CommDefaults::EMPTY
+        };
+
+        fn lookup(&self, _index: u16, _subindex: u8) -> Option<&'static OdEntryMeta> {
+            None
+        }
+        fn read(&self, _index: u16, _subindex: u8, _buf: &mut [u8]) -> Result<usize, OdError> {
+            Err(OdError::NotFound)
+        }
+        fn write(&mut self, _index: u16, _subindex: u8, _data: &[u8]) -> Result<(), OdError> {
+            Err(OdError::NotFound)
+        }
+        fn sub_count(&self, _: u16) -> Option<u8> {
+            None
+        }
+    }
+
+    struct SyncPlan {
         sync_cob_id: u32,
         cycle_period_us: u32,
         sync_window_us: u32,
         counter_overflow: u8,
     }
 
-    static SYNC_OD_META: &[OdEntryMeta] = &[
-        OdEntryMeta {
-            index: 0x1000,
-            subindex: 0,
-            data_type: DataType::U32,
-            access: AccessType::Ro,
-            pdo_mappable: false,
-            name: "device_type",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1005,
-            subindex: 0,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "cob_id_sync",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1006,
-            subindex: 0,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "communication_cycle_period",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1007,
-            subindex: 0,
-            data_type: DataType::U32,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "synchronous_window_length",
-            max_size: None,
-        },
-        OdEntryMeta {
-            index: 0x1019,
-            subindex: 0,
-            data_type: DataType::U8,
-            access: AccessType::Rw,
-            pdo_mappable: false,
-            name: "sync_counter_overflow",
-            max_size: None,
-        },
-    ];
-
-    impl ObjectDictionary for SyncOd {
-        fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
-            SYNC_OD_META
-                .iter()
-                .find(|e| e.index == index && e.subindex == subindex)
-        }
-        fn read(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError> {
-            match (index, subindex) {
-                (0x1000, 0) => {
-                    buf[..4].copy_from_slice(&self.device_type.to_le_bytes());
-                    Ok(4)
-                }
-                (0x1005, 0) => {
-                    buf[..4].copy_from_slice(&self.sync_cob_id.to_le_bytes());
-                    Ok(4)
-                }
-                (0x1006, 0) => {
-                    buf[..4].copy_from_slice(&self.cycle_period_us.to_le_bytes());
-                    Ok(4)
-                }
-                (0x1007, 0) => {
-                    buf[..4].copy_from_slice(&self.sync_window_us.to_le_bytes());
-                    Ok(4)
-                }
-                (0x1019, 0) => {
-                    buf[0] = self.counter_overflow;
-                    Ok(1)
-                }
-                _ => Err(OdError::NotFound),
-            }
-        }
-        fn write(&mut self, index: u16, subindex: u8, data: &[u8]) -> Result<(), OdError> {
-            match (index, subindex) {
-                (0x1005, 0) => {
-                    self.sync_cob_id = u32::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1006, 0) => {
-                    self.cycle_period_us = u32::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1007, 0) => {
-                    self.sync_window_us = u32::from_le_bytes(data.try_into().unwrap());
-                    Ok(())
-                }
-                (0x1019, 0) => {
-                    self.counter_overflow = data[0];
-                    Ok(())
-                }
-                _ => Err(OdError::ReadOnly),
-            }
-        }
-        fn sub_count(&self, _: u16) -> Option<u8> {
-            Some(0)
+    impl<OD: ObjectDictionary> NodeHooks<OD> for SyncPlan {
+        fn on_reset(&mut self, _cause: ResetCause, ctx: &mut ResetCtx<'_, OD>) -> Result<(), ResetError> {
+            // 0x1019 must be written while 0x1006 == 0 (CiA 301).
+            ctx.write_local(0x1006, 0, &0u32.to_le_bytes())?;
+            ctx.write_local(0x1019, 0, &[self.counter_overflow])?;
+            ctx.write_local(0x1005, 0, &self.sync_cob_id.to_le_bytes())?;
+            ctx.write_local(0x1007, 0, &self.sync_window_us.to_le_bytes())?;
+            ctx.write_local(0x1006, 0, &self.cycle_period_us.to_le_bytes())?;
+            Ok(())
         }
     }
 
-    fn make_sync_node(od: SyncOd) -> (Node<SyncOd, 0, 0>, MailboxTransport<32, 32>) {
-        let config = NodeConfig::<0, 0> {
+    fn make_sync_node_with_plan(
+        plan: &mut SyncPlan,
+    ) -> (Node<SyncOd, 0, 0>, MailboxTransport<32, 32>) {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [],
-            rpdo: [],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<SyncOd, 0, 0> = Node::new(config, od);
+        let mut node: Node<SyncOd, 0, 0> = Node::new(config, SyncOd);
         let mut transport = MailboxTransport::<32, 32>::new();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), plan);
         while transport.next_to_transmit().is_some() {}
         (node, transport)
     }
 
-    fn sync_od(sync_cob_id: u32, cycle_period_us: u32, counter_overflow: u8) -> SyncOd {
-        SyncOd {
-            device_type: 0x191,
+    fn sync_plan(sync_cob_id: u32, cycle_period_us: u32, counter_overflow: u8) -> SyncPlan {
+        SyncPlan {
             sync_cob_id,
             cycle_period_us,
             sync_window_us: 0,
@@ -3751,21 +3147,16 @@ mod tests {
         }
     }
 
-    fn sync_od_with_window(window_us: u32) -> SyncOd {
-        SyncOd {
-            sync_window_us: window_us,
-            ..sync_od(0x080, 0, 0)
-        }
-    }
-
     #[test]
     fn sync_cob_id_defaults_and_follows_1005() {
-        let (node, _) = make_sync_node(sync_od(0x080, 0, 0));
+        let mut plan = sync_plan(0x080, 0, 0);
+        let (node, _) = make_sync_node_with_plan(&mut plan);
         assert_eq!(node.sync_cob_id(), Some(0x080));
         assert_eq!(node.sync_period_us(), 0, "consumer only without bit 30");
         assert_eq!(node.sync_window_us(), 0, "missing/zero 0x1007 is unlimited");
 
-        let (node, _) = make_sync_node(sync_od(0x123, 0, 0));
+        let mut plan2 = sync_plan(0x123, 0, 0);
+        let (node, _) = make_sync_node_with_plan(&mut plan2);
         assert_eq!(node.sync_cob_id(), Some(0x123));
     }
 
@@ -3777,12 +3168,13 @@ mod tests {
             (0, uncounted, [&[1][..], &[0, 0][..]]),
             (3, counted, [&[][..], &[0, 0][..]]),
         ] {
-            let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, overflow));
+            let mut plan = sync_plan(0x080, 0, overflow);
+            let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
             for payload in invalid {
                 transport
                     .store_received(CanFrame::new(0x080, payload).unwrap())
                     .unwrap();
-                node.process(&mut transport, &TestClock(1000));
+                node.process(&mut transport, &TestClock(1000), &mut plan);
                 assert!(!node.sync_window.allows_transmit(1000));
             }
             assert_eq!(node.sync_length_errors(), 2);
@@ -3791,7 +3183,7 @@ mod tests {
                 transport
                     .store_received(CanFrame::new(0x080, payload).unwrap())
                     .unwrap();
-                node.process(&mut transport, &TestClock(1000));
+                node.process(&mut transport, &TestClock(1000), &mut plan);
                 assert!(node.sync_window.allows_transmit(1000), "payload {payload:?}");
                 assert_eq!(node.sync_length_errors(), 2);
             }
@@ -3805,7 +3197,7 @@ mod tests {
             transport
                 .store_received(CanFrame::new(id, &[1]).unwrap())
                 .unwrap();
-            node.process(&mut transport, &TestClock(1000));
+            node.process(&mut transport, &TestClock(1000), &mut ());
             assert_eq!(node.sync_length_errors(), expected);
         }
         node.request_reset(ResetType::Communication);
@@ -3815,43 +3207,81 @@ mod tests {
     #[test]
     #[should_panic(expected = "OD 0x1005 contains an invalid or unsupported")]
     fn node_new_rejects_an_invalid_static_sync_cob_id() {
-        // Static OD defaults obey the same rule as SDO downloads: COB-ID 0
-        // would claim NMT and is never a disabled-SYNC encoding.
-        let _ = make_sync_node(sync_od(0, 0, 0));
+        struct BadSyncCobOd;
+        impl ObjectDictionary for BadSyncCobOd {
+            type Comm = FixedCommStorage<0, 0, 0, 0, 0>;
+            const COMM_DEFAULTS: CommDefaults = CommDefaults {
+                sync_cob_id: Some((0, AccessType::Rw)),
+                ..CommDefaults::EMPTY
+            };
+            fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> { None }
+            fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> { Err(OdError::NotFound) }
+            fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> { Err(OdError::NotFound) }
+            fn sub_count(&self, _: u16) -> Option<u8> { None }
+        }
+        let _node: Node<BadSyncCobOd, 0, 0> = Node::new(
+            NodeConfig {
+                node_id: NodeId::new(1).unwrap(),
+                heartbeat_interval_ms: 0,
+                auto_start: true,
+                identity: LssIdentity::default(),
+            },
+            BadSyncCobOd,
+        );
     }
 
     #[test]
     #[should_panic(expected = "OD 0x1019 contains an invalid")]
     fn node_new_rejects_an_invalid_static_sync_counter_overflow() {
-        let _ = make_sync_node(sync_od(0x080, 0, 241));
+        struct BadSyncOverflowOd;
+        impl ObjectDictionary for BadSyncOverflowOd {
+            type Comm = FixedCommStorage<0, 0, 0, 0, 0>;
+            const COMM_DEFAULTS: CommDefaults = CommDefaults {
+                sync_counter_overflow: Some((241, AccessType::Rw)),
+                ..CommDefaults::EMPTY
+            };
+            fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> { None }
+            fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> { Err(OdError::NotFound) }
+            fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> { Err(OdError::NotFound) }
+            fn sub_count(&self, _: u16) -> Option<u8> { None }
+        }
+        let _node: Node<BadSyncOverflowOd, 0, 0> = Node::new(
+            NodeConfig {
+                node_id: NodeId::new(1).unwrap(),
+                heartbeat_interval_ms: 0,
+                auto_start: true,
+                identity: LssIdentity::default(),
+            },
+            BadSyncOverflowOd,
+        );
     }
 
     #[test]
     fn sdo_write_to_1005_relocates_the_consumer() {
-        let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, 0));
+        let mut plan = sync_plan(0x080, 0, 0);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
 
-        // Expedited 4-byte download of 0x123 to 0x1005:00.
         transport
             .store_received(
                 CanFrame::new(0x601, &[0x23, 0x05, 0x10, 0x00, 0x23, 0x01, 0x00, 0x00]).unwrap(),
             )
             .unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut plan);
 
         assert_eq!(node.sync_cob_id(), Some(0x123));
     }
 
     #[test]
     fn sdo_write_to_1007_updates_the_synchronous_window() {
-        let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, 0));
+        let mut plan = sync_plan(0x080, 0, 0);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
 
-        // Expedited 4-byte download of 750 µs to 0x1007:00.
         transport
             .store_received(
                 CanFrame::new(0x601, &[0x23, 0x07, 0x10, 0x00, 0xEE, 0x02, 0x00, 0x00]).unwrap(),
             )
             .unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut plan);
 
         let response = transport.next_to_transmit().expect("SDO response");
         assert_eq!(response.data()[0], 0x60);
@@ -3861,18 +3291,19 @@ mod tests {
     #[test]
     fn sdo_write_to_1005_rejects_unsupported_and_colliding_ids() {
         for value in [
-            crate::sync::SYNC_FRAME_29BIT | 0x080, // 29-bit SYNC: not implemented
-            0x8000_0000,                           // reserved bit 31
-            0x0000_0000,                           // COB-ID 0 is NMT
-            0x0000_0601,                           // this node's SDO request ID
+            crate::sync::SYNC_FRAME_29BIT | 0x080,
+            0x8000_0000,
+            0x0000_0000,
+            0x0000_0601,
         ] {
-            let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, 0));
+            let mut plan = sync_plan(0x080, 0, 0);
+            let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
             let mut req = [0x23u8, 0x05, 0x10, 0x00, 0, 0, 0, 0];
             req[4..].copy_from_slice(&value.to_le_bytes());
             transport
                 .store_received(CanFrame::new(0x601, &req).unwrap())
                 .unwrap();
-            node.process(&mut transport, &TestClock(1000));
+            node.process(&mut transport, &TestClock(1000), &mut plan);
 
             let resp = transport.next_to_transmit().expect("SDO response");
             assert_eq!(resp.data()[0], 0x80, "expected abort for {value:#010X}");
@@ -3886,16 +3317,14 @@ mod tests {
 
     #[test]
     fn sync_producer_runs_on_the_communication_cycle_period() {
-        // 0x1005 bit 30 set + 0x1006 = 10 ms.
-        let (mut node, mut transport) =
-            make_sync_node(sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 0));
+        let mut plan = sync_plan(crate::sync::SYNC_GEN | 0x080, 10_000, 0);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
         assert_eq!(node.sync_period_us(), 10_000);
 
-        // The boot process() call armed the producer; nothing is due yet.
-        node.process(&mut transport, &TestClock(9_000));
+        node.process(&mut transport, &TestClock(9_000), &mut plan);
         assert!(drain_frames_with_id(&transport, 0x080).is_empty());
 
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         let syncs = drain_frames_with_id(&transport, 0x080);
         assert_eq!(syncs.len(), 1);
         assert_eq!(syncs[0].raw_dlc(), 0, "no counter byte without 0x1019");
@@ -3903,12 +3332,12 @@ mod tests {
 
     #[test]
     fn sync_producer_emits_counter_when_1019_is_set() {
-        let (mut node, mut transport) =
-            make_sync_node(sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 2));
+        let mut plan = sync_plan(crate::sync::SYNC_GEN | 0x080, 10_000, 2);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
 
-        node.process(&mut transport, &TestClock(10_000));
-        node.process(&mut transport, &TestClock(20_000));
-        node.process(&mut transport, &TestClock(30_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
+        node.process(&mut transport, &TestClock(20_000), &mut plan);
+        node.process(&mut transport, &TestClock(30_000), &mut plan);
 
         let syncs = drain_frames_with_id(&transport, 0x080);
         assert_eq!(syncs.len(), 3);
@@ -3918,200 +3347,234 @@ mod tests {
 
     #[test]
     fn sync_acyclic_tpdo_fires_on_a_later_pulse() {
-        // The dirty set is cleared at the end of every process() call, so a
-        // type-0 trigger has to be latched: an application event and the SYNC
-        // that carries it are almost never in the same cycle.
-        let (mut node, mut transport) = make_event_node();
-        set_tpdo_tx_type(&mut node, crate::pdo::engine::SYNC_ACYCLIC);
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1800, 2, &[crate::pdo::engine::SYNC_ACYCLIC])?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
-        // Cycle 1: application event, no SYNC.
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
         assert!(drain_frames_with_id(&transport, 0x181).is_empty());
 
-        // Cycle 2: nothing dirty any more, still no SYNC.
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut hooks);
         assert!(drain_frames_with_id(&transport, 0x181).is_empty());
 
-        // Cycle 3: the pulse arrives and must carry the cycle-1 event.
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(3000));
+        node.process(&mut transport, &TestClock(3000), &mut hooks);
         assert_eq!(
             drain_frames_with_id(&transport, 0x181).len(),
             1,
             "type-0 trigger lost between pulses"
         );
 
-        // Acyclic: one transmission per event, so the next pulse is silent.
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(4000));
+        node.process(&mut transport, &TestClock(4000), &mut hooks);
         assert!(drain_frames_with_id(&transport, 0x181).is_empty());
     }
 
     #[test]
     fn leaving_operational_discards_latched_sync_acyclic_trigger() {
-        let (mut node, mut transport) = make_event_node();
-        set_tpdo_tx_type(&mut node, crate::pdo::engine::SYNC_ACYCLIC);
+        let mut hooks = FnHooks(|_, ctx: &mut ResetCtx<'_, EventTestOd>| {
+            ctx.write_local(0x1800, 2, &[crate::pdo::engine::SYNC_ACYCLIC])?;
+            Ok(())
+        });
+        let (mut node, mut transport) = make_event_node_with_hooks(&mut hooks);
 
         node.notify_changed(0x6000, 1);
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut hooks);
 
         transport
             .store_received(CanFrame::new(0x000, &[0x80, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(2000));
+        node.process(&mut transport, &TestClock(2000), &mut hooks);
         transport
             .store_received(CanFrame::new(0x000, &[0x01, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(3000));
+        node.process(&mut transport, &TestClock(3000), &mut hooks);
         while transport.next_to_transmit().is_some() {}
 
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(4000));
+        node.process(&mut transport, &TestClock(4000), &mut hooks);
         assert!(drain_frames_with_id(&transport, 0x181).is_empty());
     }
 
     #[test]
     fn no_sync_produced_without_the_generator_bit() {
-        // 0x1006 alone must not make the node the SYNC master.
-        let (mut node, mut transport) = make_sync_node(sync_od(0x080, 10_000, 0));
+        let mut plan = sync_plan(0x080, 10_000, 0);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
         assert_eq!(node.sync_period_us(), 0);
-        node.process(&mut transport, &TestClock(50_000));
+        node.process(&mut transport, &TestClock(50_000), &mut plan);
         assert!(drain_frames_with_id(&transport, 0x080).is_empty());
     }
 
-    fn make_window_tpdo_node(window_us: u32) -> Node<SyncOd, 1, 0> {
-        let config = NodeConfig::<1, 0> {
+    struct WindowTpdoOd;
+    static WINDOW_TPDOS: &[PdoDefault] = &[PdoDefault {
+        number: PdoNumber::of::<1>(),
+        comm: crate::comm::PdoComm {
+            cob: CobIdSource::Absolute(0x181),
+            transmission_type: crate::pdo::TransmissionType::SyncCyclic(1),
+            inhibit_100us: 0,
+            timer_ms: 0,
+            sync_start: 0,
+        },
+        mapping: &[],
+        kind: MappingKindDefault::Immutable,
+    }];
+    impl ObjectDictionary for WindowTpdoOd {
+        type Comm = FixedCommStorage<1, 0, 0, 0, 0>;
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            sync_cob_id: Some((0x080, AccessType::Rw)),
+            sync_window_us: Some((500, AccessType::Rw)),
+            tpdos: WINDOW_TPDOS,
+            ..CommDefaults::EMPTY
+        };
+        fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> { None }
+        fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> { Err(OdError::NotFound) }
+        fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> { Err(OdError::NotFound) }
+        fn sub_count(&self, _: u16) -> Option<u8> { None }
+    }
+
+    fn make_window_tpdo_node() -> Node<WindowTpdoOd, 1, 0> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: crate::pdo::engine::SYNC_CYCLIC_1,
-                inhibit_time_100us: 0,
-                event_timer_ms: 0,
-                mappings: heapless::Vec::new(),
-                enabled: true,
-            }],
-            rpdo: [],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        Node::new(config, sync_od_with_window(window_us))
+        Node::new(config, WindowTpdoOd)
     }
 
     #[test]
     fn refused_sync_tpdo_retries_inside_1007_window() {
-        let mut node = make_window_tpdo_node(500);
+        let mut node = make_window_tpdo_node();
         let mut transport = MailboxTransport::<1, 32>::new();
 
-        // Boot-up occupies the only TX slot. The pulse makes TPDO1 due, but
-        // the transport refuses it and Node retains it for this window.
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         let boot = transport.next_to_transmit().expect("boot-up frame");
         assert_eq!(boot.raw_id(), 0x701);
         assert!(transport.next_to_transmit().is_none());
 
-        // The boundary itself remains inside the window.
-        node.process(&mut transport, &TestClock(1_500));
+        node.process(&mut transport, &TestClock(1_500), &mut ());
         let tpdo = transport.next_to_transmit().expect("retried TPDO");
         assert_eq!(tpdo.raw_id(), 0x181);
     }
 
     #[test]
     fn refused_sync_tpdo_is_discarded_after_1007_window() {
-        let mut node = make_window_tpdo_node(500);
+        let mut node = make_window_tpdo_node();
         let mut transport = MailboxTransport::<1, 32>::new();
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         let _ = transport.next_to_transmit().expect("boot-up frame");
 
-        node.process(&mut transport, &TestClock(1_501));
+        node.process(&mut transport, &TestClock(1_501), &mut ());
         assert!(
             transport.next_to_transmit().is_none(),
             "stale synchronous TPDO escaped after the window"
         );
 
-        // A fresh pulse opens a fresh window and schedules the next TPDO.
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(2_000));
+        node.process(&mut transport, &TestClock(2_000), &mut ());
         let tpdo = transport.next_to_transmit().expect("fresh-cycle TPDO");
         assert_eq!(tpdo.raw_id(), 0x181);
     }
 
     #[test]
     fn nmt_reset_discards_a_refused_sync_tpdo_and_window_state() {
-        let mut node = make_window_tpdo_node(500);
+        let mut node = make_window_tpdo_node();
         let mut transport = MailboxTransport::<1, 32>::new();
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         transport.store_received(sync_frame()).unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut ());
 
-        // Reset Communication while the boot-up frame still keeps the TPDO
-        // pending. Reset must remove it rather than let it escape after reboot.
         transport
             .store_received(CanFrame::new(0x000, &[0x82, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(1_100));
+        node.process(&mut transport, &TestClock(1_100), &mut ());
         let _ = transport
             .next_to_transmit()
             .expect("original boot-up frame");
 
-        node.process(&mut transport, &TestClock(1_200));
+        node.process(&mut transport, &TestClock(1_200), &mut ());
         let reboot = transport.next_to_transmit().expect("reset boot-up frame");
         assert_eq!(reboot.raw_id(), 0x701);
-        node.process(&mut transport, &TestClock(1_300));
+        node.process(&mut transport, &TestClock(1_300), &mut ());
         assert!(
             transport.next_to_transmit().is_none(),
             "pre-reset synchronous TPDO survived the communication reset"
         );
     }
 
-    /// A SYNC-aware node that also declares PDOs, so relocating SYNC has
-    /// something to collide with. Mappings are irrelevant here — only the
-    /// COB-IDs are.
-    fn make_sync_node_with_pdos(od: SyncOd) -> (Node<SyncOd, 1, 1>, MailboxTransport<32, 32>) {
-        let config = NodeConfig::<1, 1> {
+    struct SyncWithPdosOd;
+    static EMPTY_TPDOS: &[PdoDefault] = &[PdoDefault {
+        number: PdoNumber::of::<1>(),
+        comm: crate::comm::PdoComm {
+            cob: CobIdSource::NodeRelative {
+                base: 0x180,
+                flags: 0,
+            },
+            transmission_type: crate::pdo::TransmissionType::EventDriven,
+            inhibit_100us: 0,
+            timer_ms: 0,
+            sync_start: 0,
+        },
+        mapping: &[],
+        kind: MappingKindDefault::Immutable,
+    }];
+    static EMPTY_RPDOS: &[PdoDefault] = &[PdoDefault {
+        number: PdoNumber::of::<1>(),
+        comm: crate::comm::PdoComm {
+            cob: CobIdSource::NodeRelative {
+                base: 0x200,
+                flags: 0,
+            },
+            transmission_type: crate::pdo::TransmissionType::EventDriven,
+            inhibit_100us: 0,
+            timer_ms: 0,
+            sync_start: 0,
+        },
+        mapping: &[],
+        kind: MappingKindDefault::Immutable,
+    }];
+    impl ObjectDictionary for SyncWithPdosOd {
+        type Comm = FixedCommStorage<1, 1, 0, 0, 0>;
+        const COMM_DEFAULTS: CommDefaults = CommDefaults {
+            sync_cob_id: Some((0x080, AccessType::Rw)),
+            sync_period_us: Some((0, AccessType::Rw)),
+            sync_window_us: Some((0, AccessType::Rw)),
+            sync_counter_overflow: Some((0, AccessType::Rw)),
+            tpdos: EMPTY_TPDOS,
+            rpdos: EMPTY_RPDOS,
+            ..CommDefaults::EMPTY
+        };
+        fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> { None }
+        fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> { Err(OdError::NotFound) }
+        fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> { Err(OdError::NotFound) }
+        fn sub_count(&self, _: u16) -> Option<u8> { None }
+    }
+
+    fn make_sync_node_with_pdos() -> (Node<SyncWithPdosOd, 1, 1>, MailboxTransport<32, 32>) {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [TpdoConfig {
-                od_number: 0,
-                cob_id: 0x181,
-                transmission_type: 255,
-                inhibit_time_100us: 0,
-                event_timer_ms: 0,
-                mappings: heapless::Vec::new(),
-                enabled: true,
-            }],
-            rpdo: [RpdoConfig {
-                od_number: 0,
-                cob_id: 0x201,
-                transmission_type: 255,
-                deadline_ms: 0,
-                mappings: heapless::Vec::new(),
-                enabled: true,
-            }],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<SyncOd, 1, 1> = Node::new(config, od);
+        let mut node: Node<SyncWithPdosOd, 1, 1> = Node::new(config, SyncWithPdosOd);
         let mut transport = MailboxTransport::<32, 32>::new();
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut ());
         while transport.next_to_transmit().is_some() {}
         (node, transport)
     }
 
     #[test]
     fn sdo_write_to_1005_rejects_ids_other_services_own() {
-        // SYNC is dispatched ahead of all of these, so relocating onto one
-        // would mute it outright rather than merely conflict.
         for (value, what) in [
             (0x0000_0201u32, "RPDO1"),
             (0x0000_0181, "TPDO1"),
@@ -4122,13 +3585,13 @@ mod tests {
             (0x0000_0601, "SDO request"),
             (0x0000_0581, "SDO response"),
         ] {
-            let (mut node, mut transport) = make_sync_node_with_pdos(sync_od(0x080, 0, 0));
+            let (mut node, mut transport) = make_sync_node_with_pdos();
             let mut req = [0x23u8, 0x05, 0x10, 0x00, 0, 0, 0, 0];
             req[4..].copy_from_slice(&value.to_le_bytes());
             transport
                 .store_received(CanFrame::new(0x601, &req).unwrap())
                 .unwrap();
-            node.process(&mut transport, &TestClock(1000));
+            node.process(&mut transport, &TestClock(1000), &mut ());
 
             let resp = transport.next_to_transmit().expect("SDO response");
             assert_eq!(resp.data()[0], 0x80, "expected abort for {what}");
@@ -4143,13 +3606,13 @@ mod tests {
 
     #[test]
     fn sdo_write_to_1005_allows_a_free_cob_id() {
-        let (mut node, mut transport) = make_sync_node_with_pdos(sync_od(0x080, 0, 0));
+        let (mut node, mut transport) = make_sync_node_with_pdos();
         transport
             .store_received(
                 CanFrame::new(0x601, &[0x23, 0x05, 0x10, 0x00, 0x23, 0x01, 0x00, 0x00]).unwrap(),
             )
             .unwrap();
-        node.process(&mut transport, &TestClock(1000));
+        node.process(&mut transport, &TestClock(1000), &mut ());
 
         let resp = transport.next_to_transmit().expect("SDO response");
         assert_eq!(resp.data()[0], 0x60, "download should be accepted");
@@ -4157,16 +3620,35 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "SYNC COB-ID")]
+    #[should_panic(expected = "COB-ID")]
     fn node_new_rejects_a_sync_cob_id_that_collides_with_a_pdo() {
-        // The static half of the same invariant.
-        let _ = make_sync_node_with_pdos(sync_od(0x201, 0, 0));
+        struct SyncCollidePdoOd;
+        impl ObjectDictionary for SyncCollidePdoOd {
+            type Comm = FixedCommStorage<1, 1, 0, 0, 8>;
+            const COMM_DEFAULTS: CommDefaults = CommDefaults {
+                sync_cob_id: Some((0x201, AccessType::Rw)),
+                tpdos: EVENT_TPDOS,
+                rpdos: EVENT_RPDOS,
+                ..CommDefaults::EMPTY
+            };
+            fn lookup(&self, _: u16, _: u8) -> Option<&'static OdEntryMeta> { None }
+            fn read(&self, _: u16, _: u8, _: &mut [u8]) -> Result<usize, OdError> { Err(OdError::NotFound) }
+            fn write(&mut self, _: u16, _: u8, _: &[u8]) -> Result<(), OdError> { Err(OdError::NotFound) }
+            fn sub_count(&self, _: u16) -> Option<u8> { None }
+        }
+        let _node: Node<SyncCollidePdoOd, 1, 1> = Node::new(
+            NodeConfig {
+                node_id: NodeId::new(1).unwrap(),
+                heartbeat_interval_ms: 0,
+                auto_start: true,
+                identity: LssIdentity::default(),
+            },
+            SyncCollidePdoOd,
+        );
     }
 
     #[test]
     fn sdo_write_to_1019_enforces_the_counter_range() {
-        // CiA 301: 0 disables the counter, 2..=240 is the wrap value. 1 and
-        // anything above 240 are not legal.
         for (value, accepted) in [
             (0u8, true),
             (1, false),
@@ -4174,13 +3656,14 @@ mod tests {
             (240, true),
             (241, false),
         ] {
-            let (mut node, mut transport) = make_sync_node(sync_od(0x080, 0, 0));
+            let mut plan = sync_plan(0x080, 0, 0);
+            let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
             transport
                 .store_received(
                     CanFrame::new(0x601, &[0x2F, 0x19, 0x10, 0x00, value, 0, 0, 0]).unwrap(),
                 )
                 .unwrap();
-            node.process(&mut transport, &TestClock(1000));
+            node.process(&mut transport, &TestClock(1000), &mut plan);
 
             let resp = transport.next_to_transmit().expect("SDO response");
             if accepted {
@@ -4193,25 +3676,19 @@ mod tests {
 
     #[test]
     fn refused_sync_transmission_is_retried_without_advancing_the_counter() {
-        // A one-frame TX queue remains occupied by the boot-up frame, so each
-        // SYNC transmit attempt fails until the queue is drained. heapless
-        // queues deliberately do not support capacity zero.
-        let config = NodeConfig::<0, 0> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [],
-            rpdo: [],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<SyncOd, 0, 0> =
-            Node::new(config, sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 3));
+        let mut node: Node<SyncOd, 0, 0> = Node::new(config, SyncOd);
+        let mut plan = sync_plan(crate::sync::SYNC_GEN | 0x080, 10_000, 3);
         let mut transport = MailboxTransport::<1, 32>::new();
 
-        node.process(&mut transport, &TestClock(0)); // boot fills TX; producer arms
-        node.process(&mut transport, &TestClock(10_000)); // pulse due, refused
-        node.process(&mut transport, &TestClock(20_000)); // still refused
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot fills TX; producer arms
+        node.process(&mut transport, &TestClock(10_000), &mut plan); // pulse due, refused
+        node.process(&mut transport, &TestClock(20_000), &mut plan); // still refused
 
         let boot = transport.next_to_transmit().expect("queued boot-up frame");
         assert_eq!(boot.raw_id(), 0x701);
@@ -4221,7 +3698,7 @@ mod tests {
         );
 
         // With room again, the retained pulse goes out carrying counter 1.
-        node.process(&mut transport, &TestClock(30_000));
+        node.process(&mut transport, &TestClock(30_000), &mut plan);
         let syncs = drain_frames_with_id(&transport, 0x080);
         assert_eq!(syncs.len(), 1);
         assert_eq!(syncs[0].data(), &[1], "counter advanced on refused sends");
@@ -4229,37 +3706,30 @@ mod tests {
 
     #[test]
     fn nmt_reset_restarts_the_sync_producer_cycle() {
-        let (mut node, mut transport) =
-            make_sync_node(sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 3));
+        let mut plan = sync_plan(crate::sync::SYNC_GEN | 0x080, 10_000, 3);
+        let (mut node, mut transport) = make_sync_node_with_plan(&mut plan);
 
-        node.process(&mut transport, &TestClock(10_000));
-        node.process(&mut transport, &TestClock(20_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
+        node.process(&mut transport, &TestClock(20_000), &mut plan);
         let before = drain_frames_with_id(&transport, 0x080);
         assert_eq!(before.len(), 2);
         assert_eq!(before[1].data(), &[2]);
 
-        // Reset Communication re-initialises communication objects. The OD
-        // values are unchanged, so `configure` alone would keep the old phase
-        // and counter — the reset has to clear them explicitly.
         transport
             .store_received(CanFrame::new(0x000, &[0x82, 0x01]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(30_000));
+        node.process(&mut transport, &TestClock(30_000), &mut plan);
         while transport.next_to_transmit().is_some() {}
 
-        // The next process call performs the boot sequence and establishes
-        // the producer's new time base.
-        node.process(&mut transport, &TestClock(31_000));
+        node.process(&mut transport, &TestClock(31_000), &mut plan);
         while transport.next_to_transmit().is_some() {}
 
-        // Re-armed: no pulse until a full period after the reset...
-        node.process(&mut transport, &TestClock(40_999));
+        node.process(&mut transport, &TestClock(40_999), &mut plan);
         assert!(
             drain_frames_with_id(&transport, 0x080).is_empty(),
             "pulse fired before the post-reset cycle elapsed"
         );
-        // ...and the counter starts over.
-        node.process(&mut transport, &TestClock(41_000));
+        node.process(&mut transport, &TestClock(41_000), &mut plan);
         let after = drain_frames_with_id(&transport, 0x080);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].data(), &[1], "counter carried across the reset");
@@ -4268,11 +3738,11 @@ mod tests {
     #[test]
     fn nmt_session_counts_stop_and_start_in_same_process_batch() {
         let (mut node, mut transport) = make_event_node();
-        node.process(&mut transport, &TestClock(0)); // boot -> PreOp (+1)
+        node.process(&mut transport, &TestClock(0), &mut ());
         transport
             .store_received(NmtCommand::StartRemoteNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(1_000)); // PreOp -> Op (+1)
+        node.process(&mut transport, &TestClock(1_000), &mut ());
         assert_eq!(node.state(), NmtState::Operational);
         let before = node.nmt_session();
 
@@ -4282,7 +3752,7 @@ mod tests {
         transport
             .store_received(NmtCommand::StartRemoteNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(2_000));
+        node.process(&mut transport, &TestClock(2_000), &mut ());
 
         assert_eq!(node.state(), NmtState::Operational);
         assert_eq!(node.nmt_session().raw(), before.raw().wrapping_add(2));
@@ -4290,116 +3760,100 @@ mod tests {
 
     #[test]
     fn nmt_session_ignores_other_nodes_noops_and_idle_cleanup() {
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [0; 3],
-        });
+        };
         let initial = node.nmt_session();
         assert_eq!(initial.raw(), 0);
 
-        // Boot -> PreOperational (+1)
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut plan);
         assert_eq!(node.state(), NmtState::PreOperational);
         assert_eq!(node.nmt_session().raw(), 1);
 
-        // Repeated idle process() calls while PreOperational do not advance
         for t in [1_000, 2_000, 3_000] {
-            node.process(&mut transport, &TestClock(t));
+            node.process(&mut transport, &TestClock(t), &mut plan);
             assert_eq!(node.nmt_session().raw(), 1);
         }
 
-        // Stop for another node does not advance
         transport
             .store_received(NmtCommand::StopRemoteNode.to_frame(2))
             .unwrap();
-        node.process(&mut transport, &TestClock(4_000));
+        node.process(&mut transport, &TestClock(4_000), &mut plan);
         assert_eq!(node.state(), NmtState::PreOperational);
         assert_eq!(node.nmt_session().raw(), 1);
 
-        // Broadcast Stop advances (+1)
         transport
             .store_received(NmtCommand::StopRemoteNode.to_frame(0))
             .unwrap();
-        node.process(&mut transport, &TestClock(5_000));
+        node.process(&mut transport, &TestClock(5_000), &mut plan);
         assert_eq!(node.state(), NmtState::Stopped);
         assert_eq!(node.nmt_session().raw(), 2);
 
-        // Repeated idle process() while Stopped and redundant Stop do not advance
         for t in [6_000, 7_000] {
-            node.process(&mut transport, &TestClock(t));
+            node.process(&mut transport, &TestClock(t), &mut plan);
             assert_eq!(node.nmt_session().raw(), 2);
         }
         transport
             .store_received(NmtCommand::StopRemoteNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(8_000));
+        node.process(&mut transport, &TestClock(8_000), &mut plan);
         assert_eq!(node.nmt_session().raw(), 2);
 
-        // Start advances (+1), redundant Start while Operational does not
         transport
             .store_received(NmtCommand::StartRemoteNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(9_000));
+        node.process(&mut transport, &TestClock(9_000), &mut plan);
         assert_eq!(node.state(), NmtState::Operational);
         assert_eq!(node.nmt_session().raw(), 3);
 
         transport
             .store_received(NmtCommand::StartRemoteNode.to_frame(0))
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         assert_eq!(node.nmt_session().raw(), 3);
     }
 
     #[test]
     fn nmt_session_counts_resets_escalation_request_reset_and_auto_start() {
-        // auto_start boots Initializing -> PreOperational -> Operational (+2)
-        let config = NodeConfig::<0, 0> {
+        let config = NodeConfig {
             node_id: NodeId::new(1).unwrap(),
             heartbeat_interval_ms: 0,
             auto_start: true,
-            tpdo: [],
-            rpdo: [],
-            sdo_servers: [],
             identity: LssIdentity::default(),
         };
-        let mut node: Node<HbOd, 0, 0> = Node::new(
-            config,
-            HbOd {
-                producer_time: 0,
-                consumer: [0; 3],
-            },
-        );
+        let mut node: Node<HbOd, 0, 0> = Node::new(config, HbOd);
+        let mut plan = HbPlan {
+            producer_time: 0,
+            consumer: [0; 3],
+        };
         let mut transport: MailboxTransport<8, 8> = MailboxTransport::new();
         assert_eq!(node.nmt_session().raw(), 0);
 
-        node.process(&mut transport, &TestClock(0));
+        node.process(&mut transport, &TestClock(0), &mut plan);
         assert_eq!(node.state(), NmtState::Operational);
         assert_eq!(node.nmt_session().raw(), 2);
 
-        // Reset Communication (+1) followed by Reset Node escalation while
-        // Initializing (+1) in the same batch
         transport
             .store_received(NmtCommand::ResetCommunication.to_frame(1))
             .unwrap();
         transport
             .store_received(NmtCommand::ResetNode.to_frame(1))
             .unwrap();
-        node.process(&mut transport, &TestClock(1_000));
+        node.process(&mut transport, &TestClock(1_000), &mut plan);
         assert_eq!(node.state(), NmtState::Initializing);
         assert_eq!(node.nmt_session().raw(), 4);
 
-        // Next process() boots: Init -> PreOp (+1) -> Operational (+1)
-        node.process(&mut transport, &TestClock(2_000));
+        node.process(&mut transport, &TestClock(2_000), &mut plan);
         assert_eq!(node.state(), NmtState::Operational);
         assert_eq!(node.nmt_session().raw(), 6);
 
-        // Local request_reset() advances immediately (+1) without zeroing
         node.request_reset(ResetType::Communication);
         assert_eq!(node.state(), NmtState::Initializing);
         assert_eq!(node.nmt_session().raw(), 7);
 
-        // Boot after request_reset(): Init -> PreOp (+1) -> Operational (+1)
-        node.process(&mut transport, &TestClock(3_000));
+        node.process(&mut transport, &TestClock(3_000), &mut plan);
         assert_eq!(node.state(), NmtState::Operational);
         assert_eq!(node.nmt_session().raw(), 9);
     }
@@ -4408,75 +3862,69 @@ mod tests {
     fn heartbeat_boot_count_tracks_bootups_without_draining_events_and_survives_timeout_edit() {
         let remote = NodeId::new(5).unwrap();
         let unmonitored = NodeId::new(6).unwrap();
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 0,
             consumer: [(5 << 16) | 200, 0, 0],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
 
         assert_eq!(node.heartbeat_boot_count(remote), Some(0));
         assert_eq!(node.heartbeat_boot_count(unmonitored), None);
 
-        // First boot-up counts
         transport
             .store_received(CanFrame::new(0x705, &[0x00]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(10_000));
+        node.process(&mut transport, &TestClock(10_000), &mut plan);
         assert_eq!(node.heartbeat_boot_count(remote), Some(1));
 
-        // Normal heartbeat does not increment
         transport
             .store_received(CanFrame::new(0x705, &[0x05]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(20_000));
+        node.process(&mut transport, &TestClock(20_000), &mut plan);
         assert_eq!(node.heartbeat_boot_count(remote), Some(1));
 
-        // Editing only the timeout via SDO (0x1016:1) preserves boot_count
         let entry = (5u32 << 16) | 500;
         let bytes = entry.to_le_bytes();
         let req = [0x23, 0x16, 0x10, 0x01, bytes[0], bytes[1], bytes[2], bytes[3]];
         transport
             .store_received(CanFrame::new(0x601, &req).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(30_000));
+        node.process(&mut transport, &TestClock(30_000), &mut plan);
         let resp = transport.next_to_transmit().unwrap();
         assert_eq!(resp.data()[0], 0x60);
         assert_eq!(node.heartbeat_boot_count(remote), Some(1));
 
-        // Another boot-up increments on top of the preserved count without
-        // requiring next_heartbeat_event() to be drained
         transport
             .store_received(CanFrame::new(0x705, &[0x00]).unwrap())
             .unwrap();
-        node.process(&mut transport, &TestClock(40_000));
+        node.process(&mut transport, &TestClock(40_000), &mut plan);
         assert_eq!(node.heartbeat_boot_count(remote), Some(2));
         assert!(node.next_heartbeat_event().is_some());
     }
 
     #[test]
     fn repeated_process_calls_at_same_timestamp_do_not_double_fire() {
-        let (mut node, mut transport) = make_hb_node(HbOd {
+        let (mut node, mut transport) = make_hb_node();
+        let mut plan = HbPlan {
             producer_time: 100, // 100 ms heartbeat
             consumer: [(5 << 16) | 200, 0, 0],
-        });
-        node.process(&mut transport, &TestClock(0)); // boot
+        };
+        node.process(&mut transport, &TestClock(0), &mut plan); // boot
         while transport.next_to_transmit().is_some() {}
         let session = node.nmt_session();
 
-        // At t = 100 ms, the first call emits one heartbeat; repeated calls at
-        // the exact same timestamp must not emit duplicates or advance session.
         for _ in 0..8 {
-            node.process(&mut transport, &TestClock(100_000));
+            node.process(&mut transport, &TestClock(100_000), &mut plan);
         }
         assert_eq!(drain_heartbeats(&transport).len(), 1);
         assert_eq!(node.nmt_session(), session);
 
-        // Same for SYNC production: only one pulse at the period boundary.
-        let (mut sync_node, mut sync_transport) =
-            make_sync_node(sync_od(crate::sync::SYNC_GEN | 0x080, 10_000, 0));
+        let mut splan = sync_plan(crate::sync::SYNC_GEN | 0x080, 10_000, 0);
+        let (mut sync_node, mut sync_transport) = make_sync_node_with_plan(&mut splan);
         for _ in 0..8 {
-            sync_node.process(&mut sync_transport, &TestClock(10_000));
+            sync_node.process(&mut sync_transport, &TestClock(10_000), &mut splan);
         }
         assert_eq!(drain_frames_with_id(&sync_transport, 0x080).len(), 1);
     }
