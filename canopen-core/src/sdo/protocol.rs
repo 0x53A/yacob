@@ -96,6 +96,16 @@ impl AbortCode {
 pub struct SdoAbort(u32);
 
 impl SdoAbort {
+    pub const UNSUPPORTED_ACCESS: Self = Self(AbortCode::UnsupportedAccess as u32);
+    pub const WRITE_ONLY: Self = Self(AbortCode::WriteOnlyObject as u32);
+    pub const READ_ONLY: Self = Self(AbortCode::ReadOnlyObject as u32);
+    pub const OBJECT_DOES_NOT_EXIST: Self = Self(AbortCode::ObjectNotFound as u32);
+    pub const SUBINDEX_NOT_FOUND: Self = Self(AbortCode::SubindexNotFound as u32);
+    pub const DATA_TRANSFER_ERROR: Self = Self(AbortCode::DataTransferError as u32);
+    pub const DATA_TRANSFER_DEVICE_STATE: Self = Self(AbortCode::DataTransferDeviceState as u32);
+    pub const VALUE_RANGE_EXCEEDED: Self = Self(AbortCode::ValueRangeExceeded as u32);
+    pub const GENERAL_ERROR: Self = Self(AbortCode::GeneralError as u32);
+
     /// Preserve an abort exactly as it appeared on the wire.
     pub const fn new(raw: u32) -> Self {
         Self(raw)
@@ -167,11 +177,13 @@ pub const fn command_specifier(byte0: u8) -> u8 {
 }
 
 /// Encode an SDO abort frame.
+#[inline]
 pub fn encode_abort(index: u16, subindex: u8, code: AbortCode) -> [u8; 8] {
     encode_sdo_abort(index, subindex, code.into())
 }
 
 /// Encode an SDO abort frame from a raw-preserving abort code.
+#[inline(never)]
 pub fn encode_sdo_abort(index: u16, subindex: u8, code: SdoAbort) -> [u8; 8] {
     let mut data = [0u8; 8];
     data[0] = (Scs::AbortTransfer as u8) << 5; // 0x80

@@ -807,6 +807,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                 }
             }
 
+            #[inline]
             fn mapping_mut(&mut self, dir: canopen_core::comm::PdoDir, slot: usize) -> Option<(&mut [canopen_core::pdo::PdoMapping], &mut u8)> {
                 match dir {
                     canopen_core::comm::PdoDir::Tx => match slot {
@@ -834,9 +835,10 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         }
     };
 
-    // ---- Generate application struct fields & defaults ----
+    // ---- Generate application struct fields & defaults (skip external objects) ----
     let struct_fields: Vec<TokenStream> = flat
         .iter()
+        .filter(|e| !e.var.external)
         .map(|e| {
             let fname = &e.field_name;
             let ty_str = e.var.type_name.to_string();
@@ -867,6 +869,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
 
     let field_defaults: Vec<TokenStream> = flat
         .iter()
+        .filter(|e| !e.var.external)
         .map(|e| {
             let fname = &e.field_name;
             let ty_str = e.var.type_name.to_string();
@@ -1153,6 +1156,14 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             let fname = &e.field_name;
             let ty_str = e.var.type_name.to_string();
 
+            if e.var.external {
+                return quote! {
+                    (#index, #subindex) => Err(canopen_core::od::OdError::Abort(
+                        canopen_core::sdo::SdoAbort::UNSUPPORTED_ACCESS,
+                    )),
+                };
+            }
+
             if matches!(e.var.access, AccessKind::Wo) {
                 return quote! {
                     (#index, #subindex) => Err(canopen_core::od::OdError::WriteOnly),
@@ -1212,12 +1223,118 @@ pub fn generate(od: OdDefinition) -> TokenStream {
         })
         .collect();
 
+    let has_external_objects = flat.iter().any(|e| e.var.external);
+    let has_snapshot_uploads = flat
+        .iter()
+        .any(|e| matches!(e.var.upload_policy, crate::dsl::UploadPolicySpec::Snapshot));
+
+    let is_external_arms: Vec<TokenStream> = flat
+        .iter()
+        .filter(|e| e.var.external)
+        .map(|e| {
+            let index = e.index;
+            let subindex = e.subindex;
+            quote! { (#index, #subindex) => true, }
+        })
+        .collect();
+
+    let upload_policy_arms: Vec<TokenStream> = flat
+        .iter()
+        .filter_map(|e| {
+            let index = e.index;
+            let subindex = e.subindex;
+            let policy = match e.var.upload_policy {
+                crate::dsl::UploadPolicySpec::Default => return None,
+                crate::dsl::UploadPolicySpec::Const => quote! { canopen_core::od::UploadPolicy::Const },
+                crate::dsl::UploadPolicySpec::Versioned => quote! { canopen_core::od::UploadPolicy::Versioned },
+                crate::dsl::UploadPolicySpec::Snapshot => quote! { canopen_core::od::UploadPolicy::Snapshot },
+            };
+            Some(quote! { (#index, #subindex) => #policy, })
+        })
+        .collect();
+
+    let read_chunk_varlen_arms: Vec<TokenStream> = flat
+        .iter()
+        .filter(|e| !e.var.external && !matches!(e.var.access, AccessKind::Wo))
+        .filter_map(|e| {
+            let ty_str = e.var.type_name.to_string();
+            if !is_variable_length_type(&ty_str) {
+                return None;
+            }
+            let index = e.index;
+            let subindex = e.subindex;
+            let fname = &e.field_name;
+            let slice_expr = if ty_str == "visible_string" {
+                quote! { self.#fname.as_bytes() }
+            } else {
+                quote! { self.#fname.as_slice() }
+            };
+            Some(quote! {
+                (#index, #subindex) => {
+                    let data = #slice_expr;
+                    let total = data.len();
+                    let off = (offset as usize).min(total);
+                    let n = (total - off).min(buf.len());
+                    buf[..n].copy_from_slice(&data[off..off + n]);
+                    Ok(canopen_core::od::Chunk {
+                        len: n,
+                        total: Some(total as u32),
+                        version: 0,
+                    })
+                }
+            })
+        })
+        .collect();
+
+    let read_chunk_impl = if read_chunk_varlen_arms.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            fn read_chunk(
+                &self,
+                index: u16,
+                subindex: u8,
+                offset: u32,
+                buf: &mut [u8],
+            ) -> Result<canopen_core::od::Chunk, canopen_core::od::OdError> {
+                match (index, subindex) {
+                    #(#read_chunk_varlen_arms)*
+                    _ => {
+                        let mut tmp = [0u8; 8];
+                        let total = self.read(index, subindex, &mut tmp)?;
+                        let off = (offset as usize).min(total);
+                        let n = (total - off).min(buf.len());
+                        buf[..n].copy_from_slice(&tmp[off..off + n]);
+                        Ok(canopen_core::od::Chunk {
+                            len: n,
+                            total: Some(total as u32),
+                            version: 0,
+                        })
+                    }
+                }
+            }
+        }
+    };
+
     let mut write_arms: Vec<TokenStream> = Vec::new();
     let mut write_local_arms: Vec<TokenStream> = Vec::new();
     for e in &flat {
         let index = e.index;
         let subindex = e.subindex;
         let fname = &e.field_name;
+        if e.var.external {
+            write_arms.push(quote! {
+                (#index, #subindex) => Err(canopen_core::od::OdError::Abort(
+                    canopen_core::sdo::SdoAbort::UNSUPPORTED_ACCESS,
+                )),
+            });
+            write_local_arms.push(quote! {
+                (#index, #subindex) => Err(canopen_core::od::OdError::Abort(
+                    canopen_core::sdo::SdoAbort::UNSUPPORTED_ACCESS,
+                )),
+            });
+            continue;
+        }
         let ty = rust_repr_type(&e.var.type_name);
         let ty_str = e.var.type_name.to_string();
 
@@ -1383,7 +1500,7 @@ pub fn generate(od: OdDefinition) -> TokenStream {
     let mut change_variants: Vec<TokenStream> = Vec::new();
     let mut decode_arms: Vec<TokenStream> = Vec::new();
     for e in &flat {
-        if !matches!(e.var.access, AccessKind::Rw | AccessKind::Wo) {
+        if e.var.external || !matches!(e.var.access, AccessKind::Rw | AccessKind::Wo) {
             continue;
         }
         let variant = format_ident!("{}", to_camel_case(&e.field_name.to_string()));
@@ -1505,6 +1622,8 @@ pub fn generate(od: OdDefinition) -> TokenStream {
             type Comm = #comm_name;
             const COMM_DEFAULTS: canopen_core::comm::CommDefaults = #comm_defaults_name;
             const EDS_COMPRESSED: Option<&'static [u8]> = Some(Self::EDS_COMPRESSED);
+            const HAS_EXTERNAL_OBJECTS: bool = #has_external_objects;
+            const HAS_SNAPSHOT_UPLOADS: bool = #has_snapshot_uploads;
 
             fn lookup(&self, index: u16, subindex: u8) -> Option<&'static canopen_core::od::OdEntryMeta> {
                 #meta_name.iter().find(|e| e.index == index && e.subindex == subindex)
@@ -1549,6 +1668,29 @@ pub fn generate(od: OdDefinition) -> TokenStream {
                     _ => None,
                 }
             }
+
+            #[inline]
+            fn is_external(&self, index: u16, subindex: u8) -> bool {
+                match (index, subindex) {
+                    #(#is_external_arms)*
+                    _ => false,
+                }
+            }
+
+            #[inline]
+            fn upload_policy(&self, index: u16, subindex: u8) -> canopen_core::od::UploadPolicy {
+                match (index, subindex) {
+                    #(#upload_policy_arms)*
+                    _ => match self.lookup(index, subindex) {
+                        Some(m) if m.access == canopen_core::od::AccessType::Const => {
+                            canopen_core::od::UploadPolicy::Const
+                        }
+                        _ => canopen_core::od::UploadPolicy::Versioned,
+                    },
+                }
+            }
+
+            #read_chunk_impl
 
             #validate_write_impl
         }

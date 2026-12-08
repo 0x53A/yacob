@@ -906,6 +906,8 @@ fn parse_var_entry(
             default_value,
             access,
             pdo_mappable: pdo_mapping,
+            external: false,
+            upload_policy: crate::dsl::UploadPolicySpec::Default,
         },
     }))
 }

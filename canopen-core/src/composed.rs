@@ -8,7 +8,9 @@ use crate::heartbeat::HeartbeatProducer;
 use crate::hooks::LocalWriteError;
 use crate::lss::{LssIdentity, LSS_REQUEST_COB, LSS_RESPONSE_COB};
 use crate::nmt::NmtState;
-use crate::od::{AccessType, ObjectDictionary, OdEntryMeta, OdError, STORE_FORMAT_DEFLATE};
+use crate::od::{
+    AccessType, Chunk, ObjectDictionary, OdEntryMeta, OdError, UploadPolicy, STORE_FORMAT_DEFLATE,
+};
 use crate::pdo::{
     is_stack_index, PdoMapping, PdoNumber, PdoReadView, RpdoEngine, TpdoEngine, TransmissionType,
     PDO_MAX_PAYLOAD_BITS,
@@ -325,6 +327,7 @@ pub(crate) struct ComposedOdRef<'a, OD: ObjectDictionary> {
     pub node_id: NodeId,
 }
 
+#[allow(dead_code)]
 impl<OD: ObjectDictionary> ComposedOdRef<'_, OD> {
     pub fn lookup(&self, index: u16, subindex: u8) -> Option<&'static OdEntryMeta> {
         if is_stack_index(index) {
@@ -550,6 +553,60 @@ impl<OD: ObjectDictionary> ComposedOdRef<'_, OD> {
             _ => Err(OdError::NotFound),
         }
     }
+
+    pub fn is_external(&self, index: u16, subindex: u8) -> bool {
+        if is_stack_index(index) {
+            false
+        } else {
+            self.od.is_external(index, subindex)
+        }
+    }
+
+    pub fn upload_policy(&self, index: u16, subindex: u8) -> UploadPolicy {
+        if is_stack_index(index) {
+            if matches!(index, 0x1021 | 0x1022 | 0x1018 | 0x1200..=0x127F) {
+                UploadPolicy::Const
+            } else {
+                UploadPolicy::Versioned
+            }
+        } else {
+            self.od.upload_policy(index, subindex)
+        }
+    }
+
+    /// Stream a chunk of a stack object at `offset` into `buf` (RFC §7.3).
+    ///
+    /// Serves `0x1021` directly from `OD::EDS_COMPRESSED` without any staging buffer,
+    /// and other stack objects (<= 4 B) directly.
+    pub fn read_chunk(
+        &self,
+        index: u16,
+        subindex: u8,
+        offset: u32,
+        buf: &mut [u8],
+    ) -> Result<Chunk, OdError> {
+        if index == 0x1021 && subindex == 0 {
+            if !OD::COMM_DEFAULTS.has_store_eds {
+                return Err(OdError::NotFound);
+            }
+            let data = OD::EDS_COMPRESSED.ok_or(OdError::NotFound)?;
+            let total = data.len();
+            let off = (offset as usize).min(total);
+            let n = (total - off).min(buf.len());
+            buf[..n].copy_from_slice(&data[off..off + n]);
+            return Ok(Chunk {
+                len: n,
+                total: Some(total as u32),
+                version: 0,
+            });
+        }
+        let total = self.read(index, subindex, buf)?;
+        Ok(Chunk {
+            len: total,
+            total: Some(total as u32),
+            version: 0,
+        })
+    }
 }
 
 impl<OD: ObjectDictionary> PdoReadView for ComposedOdRef<'_, OD> {
@@ -563,6 +620,98 @@ impl<OD: ObjectDictionary> PdoReadView for ComposedOdRef<'_, OD> {
 }
 
 // ---- COB-ID plan collision checking (RFC §7.1, §7.2) ----
+
+/// Owner of a COB-ID claim in [`CobIdPlan`] (RFC §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CobIdOwner {
+    Nmt,
+    DefaultSdoRx,
+    DefaultSdoTx,
+    OwnHeartbeat,
+    Emcy,
+    LssRequest,
+    LssResponse,
+    Sync,
+    ExtraSdoRx(u16),
+    ExtraSdoTx(u16),
+    Tpdo(PdoNumber),
+    Rpdo(PdoNumber),
+    HeartbeatConsumer(u8),
+}
+
+/// Storage-free view of every active COB-ID claimed by a node (RFC §7.1).
+///
+/// Iterates lazily with no capacity cap: NMT, default SDO RX/TX, own heartbeat,
+/// enabled EMCY, LSS, active SYNC, `0x1201+` SDO servers, enabled PDOs, and
+/// monitored `0x1016` heartbeat producers.
+pub struct CobIdPlan<'a, C: CommStorage> {
+    pub(crate) comm: &'a C,
+    pub(crate) sync: &'a ScalarSyncConfig,
+    pub(crate) emcy_cob: CobIdSource,
+    pub(crate) node_id: NodeId,
+    pub(crate) max_hb_monitors: usize,
+}
+
+impl<'a, C: CommStorage> CobIdPlan<'a, C> {
+    /// Lazily visit every `(CobIdOwner, cob_id)` claim in the active plan.
+    pub fn for_each_claim(&self, mut f: impl FnMut(CobIdOwner, u16)) {
+        f(CobIdOwner::Nmt, CobId::nmt().raw());
+        f(CobIdOwner::DefaultSdoRx, CobId::sdo_rx(self.node_id).raw());
+        f(CobIdOwner::DefaultSdoTx, CobId::sdo_tx(self.node_id).raw());
+        f(CobIdOwner::OwnHeartbeat, CobId::heartbeat(self.node_id).raw());
+        if self.emcy_cob.is_enabled(self.node_id) {
+            f(CobIdOwner::Emcy, self.emcy_cob.cob_id(self.node_id));
+        }
+        f(CobIdOwner::LssRequest, LSS_REQUEST_COB);
+        f(CobIdOwner::LssResponse, LSS_RESPONSE_COB);
+        if let Some(sync_id) = self.sync.cob_id() {
+            f(CobIdOwner::Sync, sync_id);
+        }
+        for srv in self.comm.sdo_servers() {
+            f(CobIdOwner::ExtraSdoRx(srv.number), srv.cob_rx.cob_id(self.node_id));
+            f(CobIdOwner::ExtraSdoTx(srv.number), srv.cob_tx.cob_id(self.node_id));
+        }
+        for slot in 0..C::TPDO {
+            let p = self.comm.pdo(PdoDir::Tx, slot);
+            if p.cob.is_enabled(self.node_id) {
+                if let Some(num) = self.comm.pdo_number(PdoDir::Tx, slot) {
+                    f(CobIdOwner::Tpdo(num), p.cob.cob_id(self.node_id));
+                }
+            }
+        }
+        for slot in 0..C::RPDO {
+            let p = self.comm.pdo(PdoDir::Rx, slot);
+            if p.cob.is_enabled(self.node_id) {
+                if let Some(num) = self.comm.pdo_number(PdoDir::Rx, slot) {
+                    f(CobIdOwner::Rpdo(num), p.cob.cob_id(self.node_id));
+                }
+            }
+        }
+        let hb_slice = self.comm.hb_consumers();
+        let active_hb = hb_slice.len().min(self.max_hb_monitors);
+        for &raw in &hb_slice[..active_hb] {
+            let timeout = (raw & 0xFFFF) as u16;
+            let producer = ((raw >> 16) & 0xFF) as u8;
+            if timeout != 0 && (1..=127).contains(&producer) {
+                f(
+                    CobIdOwner::HeartbeatConsumer(producer),
+                    CobId::heartbeat(NodeId::new(producer).unwrap()).raw(),
+                );
+            }
+        }
+    }
+
+    /// True if the active COB-ID plan has no forbidden collisions (RFC §7.2).
+    pub fn is_valid(&self) -> bool {
+        validate_cob_id_plan(
+            self.comm,
+            self.sync,
+            self.emcy_cob,
+            self.node_id,
+            self.max_hb_monitors,
+        )
+    }
+}
 
 /// Check whether the complete active COB-ID plan for `(comm, sync, emcy, node_id)` is
 /// collision-free:
@@ -841,7 +990,7 @@ pub(crate) struct ComposedOdMut<'a, OD: ObjectDictionary, const TPDO: usize, con
 impl<OD: ObjectDictionary, const TPDO: usize, const RPDO: usize>
     ComposedOdMut<'_, OD, TPDO, RPDO>
 {
-    fn as_ref(&self) -> ComposedOdRef<'_, OD> {
+    pub(crate) fn as_ref(&self) -> ComposedOdRef<'_, OD> {
         ComposedOdRef {
             od: self.od,
             comm: self.comm,

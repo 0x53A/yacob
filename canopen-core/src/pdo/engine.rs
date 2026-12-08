@@ -1,6 +1,7 @@
 use crate::cobid::NodeId;
 use crate::comm::{CommStorage, PdoDir};
-use crate::od::{ObjectDictionary, OdEntryMeta, OdError, OdEvent, OdEventSource};
+use crate::hooks::{NodeHooks, ObjectId, RpdoDisposition, RpdoFieldReq};
+use crate::od::{AccessType, ObjectDictionary, OdEntryMeta, OdError, OdEvent, OdEventSource};
 use crate::transport::CanFrame;
 use heapless::{Deque, Vec};
 
@@ -564,14 +565,17 @@ impl<const N: usize> TpdoEngine<N> {
 /// Shared by immediate (event-driven) and deferred (synchronous, applied on
 /// SYNC) commits so both produce identical OD writes and events.
 fn apply_mapped<OD: ObjectDictionary, const EVT_QUEUE: usize>(
+    pdo_number: PdoNumber,
     mappings: &[PdoMapping],
     data: &[u8],
     od: &mut OD,
     events: &mut Deque<OdEvent, EVT_QUEUE>,
-) -> u32 {
+    hooks: &mut impl NodeHooks<OD>,
+) -> (u32, bool) {
     let mut bit_offset: usize = 0;
     let mut object_data = [0u8; 8];
     let mut dropped = 0u32;
+    let mut any_written = false;
 
     for mapping in mappings {
         let bit_len = mapping.bit_length as usize;
@@ -584,28 +588,40 @@ fn apply_mapped<OD: ObjectDictionary, const EVT_QUEUE: usize>(
             bit_offset = end_bit;
             continue;
         }
-        if is_stack_index(mapping.index) {
-            // Stack objects are never valid RPDO targets (RFC §6.5).
+        if is_stack_index(mapping.index) || od.is_external(mapping.index, mapping.subindex) {
+            // Stack and external objects are never valid RPDO targets (RFC §6.5, §7.4).
+            bit_offset = end_bit;
+            continue;
+        }
+        let Some(meta) = od.lookup(mapping.index, mapping.subindex) else {
+            bit_offset = end_bit;
+            continue;
+        };
+        if matches!(meta.access, AccessType::Ro | AccessType::Const) {
             bit_offset = end_bit;
             continue;
         }
         super::copy_pdo_bits(data, bit_offset, &mut object_data, 0, bit_len);
-        let write_len = match od
-            .lookup(mapping.index, mapping.subindex)
-            .and_then(|meta| meta.data_type.size().map(|size| (meta.data_type, size)))
-        {
-            Some((data_type, size)) if size >= object_len && size <= object_data.len() => {
-                if is_signed_integer(data_type) {
+        let write_len = match meta.data_type.size() {
+            Some(size) if size >= object_len && size <= object_data.len() => {
+                if is_signed_integer(meta.data_type) {
                     super::sign_extend_pdo_bits(&mut object_data[..size], bit_len);
                 }
                 size
             }
             _ => object_len,
         };
-        if od
-            .write(mapping.index, mapping.subindex, &object_data[..write_len])
-            .is_ok()
+        let req = RpdoFieldReq {
+            pdo: pdo_number,
+            obj: ObjectId::new(mapping.index, mapping.subindex),
+            data: &object_data[..write_len],
+        };
+        if hooks.on_rpdo_write(od, &req) == RpdoDisposition::Commit
+            && od
+                .write(mapping.index, mapping.subindex, &object_data[..write_len])
+                .is_ok()
         {
+            any_written = true;
             if events.is_full() {
                 let _ = events.pop_front();
                 dropped = dropped.saturating_add(1);
@@ -619,7 +635,7 @@ fn apply_mapped<OD: ObjectDictionary, const EVT_QUEUE: usize>(
         object_data.fill(0);
         bit_offset = end_bit;
     }
-    dropped
+    (dropped, any_written)
 }
 
 fn is_signed_integer(data_type: crate::datatypes::DataType) -> bool {
@@ -710,17 +726,34 @@ impl<const N: usize> RpdoEngine<N> {
         events: &mut Deque<OdEvent, EVT_QUEUE>,
         now_us: u64,
     ) -> (bool, u32) {
+        let (m, d, _) = self.on_frame_with_hooks(comm, node_id, frame, now_us, od, events, &mut ());
+        (m, d)
+    }
+
+    /// Process an incoming CAN frame against all enabled RPDOs with per-field hooks (RFC §5.3).
+    /// Returns `(matched, dropped_events, any_od_written)`.
+    pub fn on_frame_with_hooks<OD: ObjectDictionary, const EVT_QUEUE: usize>(
+        &mut self,
+        comm: &impl CommStorage,
+        node_id: NodeId,
+        frame: &CanFrame,
+        now_us: u64,
+        od: &mut OD,
+        events: &mut Deque<OdEvent, EVT_QUEUE>,
+        hooks: &mut impl NodeHooks<OD>,
+    ) -> (bool, u32, bool) {
         let mut matched = false;
         let mut dropped = 0u32;
+        let mut any_written = false;
 
         for slot in 0..N {
-            if comm.pdo_number(PdoDir::Rx, slot).is_none() {
-                continue;
-            }
             let pdo = comm.pdo(PdoDir::Rx, slot);
             if !pdo.cob.is_enabled(node_id) || frame.raw_id() != pdo.cob.cob_id(node_id) {
                 continue;
             }
+            let Some(pdo_number) = comm.pdo_number(PdoDir::Rx, slot) else {
+                continue;
+            };
             matched = true;
             let mappings = comm.mapping(PdoDir::Rx, slot);
             let active = mappings.active_entries();
@@ -739,33 +772,69 @@ impl<const N: usize> RpdoEngine<N> {
                 continue;
             }
 
-            dropped = dropped.saturating_add(apply_mapped(active, frame.data(), od, events));
+            let (d, w) = apply_mapped(pdo_number, active, frame.data(), od, events, hooks);
+            dropped = dropped.saturating_add(d);
+            any_written |= w;
         }
 
-        (matched, dropped)
+        (matched, dropped, any_written)
     }
 
-    /// Commit every buffered synchronous RPDO to the OD, in slot order.
+    /// Process an incoming CAN frame against all enabled RPDOs (without hooks).
+    pub fn on_frame<OD: ObjectDictionary, const EVT_QUEUE: usize>(
+        &mut self,
+        comm: &impl CommStorage,
+        node_id: NodeId,
+        frame: &CanFrame,
+        now_us: u64,
+        od: &mut OD,
+        events: &mut Deque<OdEvent, EVT_QUEUE>,
+    ) -> (bool, u32) {
+        let (m, d, _) = self.on_frame_with_hooks(comm, node_id, frame, now_us, od, events, &mut ());
+        (m, d)
+    }
+
+    /// Commit every buffered synchronous RPDO to the OD with per-field hooks (RFC §5.3).
+    /// Returns `(dropped_events, any_od_written)`.
+    pub fn on_sync_with_hooks<OD: ObjectDictionary, const EVT_QUEUE: usize>(
+        &mut self,
+        comm: &impl CommStorage,
+        od: &mut OD,
+        events: &mut Deque<OdEvent, EVT_QUEUE>,
+        hooks: &mut impl NodeHooks<OD>,
+    ) -> (u32, bool) {
+        let mut dropped = 0u32;
+        let mut any_written = false;
+        for slot in 0..N {
+            let Some(frame) = self.pending[slot].take() else {
+                continue;
+            };
+            let Some(pdo_number) = comm.pdo_number(PdoDir::Rx, slot) else {
+                continue;
+            };
+            let mappings = comm.mapping(PdoDir::Rx, slot);
+            let (d, w) = apply_mapped(
+                pdo_number,
+                mappings.active_entries(),
+                frame.data(),
+                od,
+                events,
+                hooks,
+            );
+            dropped = dropped.saturating_add(d);
+            any_written |= w;
+        }
+        (dropped, any_written)
+    }
+
+    /// Commit every buffered synchronous RPDO to the OD, in slot order (without hooks).
     pub fn on_sync<OD: ObjectDictionary, const EVT_QUEUE: usize>(
         &mut self,
         comm: &impl CommStorage,
         od: &mut OD,
         events: &mut Deque<OdEvent, EVT_QUEUE>,
     ) -> u32 {
-        let mut dropped = 0u32;
-        for slot in 0..N {
-            let Some(frame) = self.pending[slot].take() else {
-                continue;
-            };
-            let mappings = comm.mapping(PdoDir::Rx, slot);
-            dropped = dropped.saturating_add(apply_mapped(
-                mappings.active_entries(),
-                frame.data(),
-                od,
-                events,
-            ));
-        }
-        dropped
+        self.on_sync_with_hooks(comm, od, events, &mut ()).0
     }
 
     /// Is a frame buffered for the RPDO with the given CANopen number?

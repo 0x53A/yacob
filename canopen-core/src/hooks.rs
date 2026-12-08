@@ -2,8 +2,107 @@
 //! `LocalWriteError`) — RFC §5.2, §6.2, §10.4.
 
 use crate::cobid::NodeId;
-use crate::od::OdError;
+use crate::od::{Chunk, OdError};
+use crate::pdo::PdoNumber;
 use crate::sdo::SdoAbort;
+
+/// Object dictionary `(index, subindex)` address (RFC §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ObjectId {
+    pub index: u16,
+    pub sub: u8,
+}
+
+impl ObjectId {
+    pub const fn new(index: u16, sub: u8) -> Self {
+        Self { index, sub }
+    }
+}
+
+/// SDO server channel index (`0` = default `0x1200` server, `1..` = `0x1201+` servers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SdoCh(pub u8);
+
+/// Disposition returned by [`NodeHooks::on_sdo_write`] (RFC §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteDisposition {
+    /// Commit the value to the OD and send a normal SDO download response.
+    Commit,
+    /// Hook handled the write itself; skip `od.write` and send a normal SDO response.
+    Handled,
+    /// Reject the write and send the given SDO abort code.
+    Abort(SdoAbort),
+    /// Defer completion to an asynchronous worker (`Node::take_deferred` / `complete_sdo`).
+    Defer,
+}
+
+/// Disposition returned by [`NodeHooks::on_sdo_read`] (RFC §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadDisposition {
+    /// Serve the read from the OD (or external provider).
+    Serve,
+    /// Reject the read and send the given SDO abort code.
+    Abort(SdoAbort),
+    /// Defer completion until an asynchronous worker refreshes the OD and calls `complete_sdo`.
+    Defer,
+}
+
+/// Disposition returned by [`NodeHooks::on_rpdo_write`] (RFC §5.2, §5.3).
+///
+/// `Defer` is intentionally unrepresentable for RPDO fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpdoDisposition {
+    /// Write this mapped field into the OD.
+    Commit,
+    /// Reject this mapped field (other fields in the same RPDO remain writable).
+    Reject,
+}
+
+/// Disposition returned by [`NodeHooks::external_end`] (RFC §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndDisposition {
+    /// Commit the external write and send a normal SDO download response.
+    Commit,
+    /// Reject the write (delivers `external_abort(AbortReason::Rejected)` and aborts to client).
+    Abort(SdoAbort),
+    /// Defer completion to a worker (`Node::take_deferred` / `complete_sdo`).
+    Defer,
+}
+
+/// Why an open external write transaction was aborted (RFC §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum AbortReason {
+    /// Client sent an SDO abort frame.
+    ClientAbort,
+    /// Client started a new transfer on the same channel before the old one finished.
+    Superseded,
+    /// SDO inactivity timeout expired.
+    Timeout,
+    /// Node entered NMT Stopped state.
+    NmtStop,
+    /// Node reset (`apply_reset`).
+    Reset,
+    /// `external_data`, `external_end`, or deferred `complete_sdo(Err)` / `release` rejected it.
+    Rejected,
+}
+
+/// SDO write request passed to [`NodeHooks::on_sdo_write`] (RFC §5.2).
+#[derive(Clone, Copy, Debug)]
+pub struct SdoWriteReq<'a> {
+    pub obj: ObjectId,
+    pub data: &'a [u8],
+}
+
+/// Single mapped RPDO field passed to [`NodeHooks::on_rpdo_write`] (RFC §5.2, §5.3).
+#[derive(Clone, Copy, Debug)]
+pub struct RpdoFieldReq<'a> {
+    pub pdo: PdoNumber,
+    pub obj: ObjectId,
+    pub data: &'a [u8],
+}
 
 /// Why a CANopen reset is running (RFC §10.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,11 +221,84 @@ impl<'a, OD> ResetCtx<'a, OD> {
 
 /// Synchronous application callbacks invoked by [`Node`](crate::node::Node) (RFC §5.2).
 ///
-/// Phase 2a.1 introduces `on_reset`; Phase 2a.2 adds SDO, RPDO, and external-object hooks.
+/// All methods have default implementations so an application overrides only what it needs.
 pub trait NodeHooks<OD> {
+    /// Called on SDO downloads to application objects after existence, access, and
+    /// `OD::validate_write` succeed, and before `od.write` (RFC §5.3).
+    fn on_sdo_write(
+        &mut self,
+        _od: &OD,
+        _ch: SdoCh,
+        _req: &SdoWriteReq<'_>,
+    ) -> WriteDisposition {
+        WriteDisposition::Commit
+    }
+
+    /// Called on SDO uploads from application objects after existence and access checks
+    /// succeed, and before reading from the OD (RFC §5.3).
+    fn on_sdo_read(&mut self, _od: &OD, _ch: SdoCh, _obj: ObjectId) -> ReadDisposition {
+        ReadDisposition::Serve
+    }
+
+    /// Called per mapped field when an RPDO commits to application objects (RFC §5.3).
+    ///
+    /// Rejecting one field skips only that field; other fields in the same RPDO remain
+    /// writable.
+    fn on_rpdo_write(&mut self, _od: &OD, _req: &RpdoFieldReq<'_>) -> RpdoDisposition {
+        RpdoDisposition::Commit
+    }
+
+    /// External object read (RFC §7.4). Only called for objects declared `external`.
+    fn external_read(
+        &mut self,
+        _ch: SdoCh,
+        _obj: ObjectId,
+        _offset: u32,
+        _buf: &mut [u8],
+    ) -> Result<Chunk, SdoAbort> {
+        Err(SdoAbort::OBJECT_DOES_NOT_EXIST)
+    }
+
+    /// Begin an external object write transaction (RFC §7.4). Returning `Err` opens no
+    /// transaction (no `external_abort` follows).
+    fn external_begin(
+        &mut self,
+        _ch: SdoCh,
+        _obj: ObjectId,
+        _total: Option<u32>,
+    ) -> Result<(), SdoAbort> {
+        Err(SdoAbort::UNSUPPORTED_ACCESS)
+    }
+
+    /// Deliver data for an open external write transaction (RFC §7.4).
+    fn external_data(
+        &mut self,
+        _ch: SdoCh,
+        _obj: ObjectId,
+        _offset: u32,
+        _data: &[u8],
+    ) -> Result<(), SdoAbort> {
+        Err(SdoAbort::UNSUPPORTED_ACCESS)
+    }
+
+    /// Finish an open external write transaction (RFC §7.4).
+    fn external_end(
+        &mut self,
+        _ch: SdoCh,
+        _obj: ObjectId,
+        _crc_ok: bool,
+    ) -> EndDisposition {
+        EndDisposition::Abort(SdoAbort::UNSUPPORTED_ACCESS)
+    }
+
+    /// Abort notification for an open external write transaction (RFC §7.4).
+    ///
+    /// Guaranteed to be delivered at most once per accepted `external_begin`.
+    fn external_abort(&mut self, _ch: SdoCh, _obj: ObjectId, _why: AbortReason) {}
+
     /// Runs synchronously during power-on and every CANopen reset, after the stack has
     /// restored `OD::COMM_DEFAULTS` and applied any pending LSS node ID, and before
-    /// boot-up is sent.
+    /// boot-up is sent (RFC §10.4).
     ///
     /// Returning `Err` withholds boot-up and sets `node.config_fault()`.
     fn on_reset(

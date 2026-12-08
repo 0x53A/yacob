@@ -545,6 +545,8 @@ mod tests {
                     default_value: None,
                     access: AccessKind::Ro,
                     pdo_mappable: true,
+                    external: false,
+                    upload_policy: crate::dsl::UploadPolicySpec::Default,
                 }),
             }],
             pdos,

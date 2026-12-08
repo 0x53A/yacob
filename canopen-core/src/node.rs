@@ -8,14 +8,21 @@ use crate::emcy::EmcyProducer;
 use crate::heartbeat::{
     HeartbeatEvent, HeartbeatEventBuf, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer,
 };
-use crate::hooks::{LocalWriteError, NodeHooks, ResetCause, ResetCtx, ResetError, ResetWriter};
+use crate::hooks::{
+    AbortReason, EndDisposition, LocalWriteError, NodeHooks, ObjectId, ReadDisposition, ResetCause,
+    ResetCtx, ResetError, ResetWriter, SdoCh, SdoWriteReq, WriteDisposition,
+};
 use crate::lss::{LssIdentity, LssSlave};
 use crate::nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
-use crate::od::{ObjectDictionary, OdError, OdEvent};
+use crate::od::{AccessType, ObjectDictionary, OdError, OdEvent, OdEventSource, UploadPolicy};
 #[cfg(feature = "embassy")]
 use crate::od::OdEventSignal;
-use crate::pdo::{PdoNumber, RpdoEngine, TpdoEngine};
-use crate::sdo::{ReservedCobIds, SdoCobIds, SdoContext, SdoServer};
+use crate::pdo::{is_stack_index, PdoNumber, RpdoEngine, TpdoEngine};
+use crate::sdo::server::{is_pdo_config_index, od_error_to_abort, od_read_abort, od_write_abort};
+use crate::sdo::{
+    AbortCode, ClaimedSdo, SdoAbort, SdoHost, SdoOpState, SdoReadOutcome, SdoServer,
+    SdoWriteOutcome, Stale,
+};
 use crate::sync::{SyncCobId, SyncConsumer, SyncProducer, SyncWindow};
 use crate::time::Clock;
 use crate::transport::CanFrame;
@@ -123,6 +130,8 @@ pub struct Node<
     auto_start: bool,
     pending_reset: Option<ResetCause>,
     config_fault: Option<ResetError>,
+    /// Monotonic OD mutation counter for torn-read detection on `Versioned` uploads (RFC §7.3).
+    od_version: u32,
     event_queue: Deque<OdEvent, EVT_QUEUE>,
     event_overflow_count: u32,
     reset_event: Option<ResetType>,
@@ -143,61 +152,413 @@ enum SdoServerSel {
     Extra(usize),
 }
 
-/// One protocol-owned response, not a general outgoing FIFO.
+/// One protocol-owned block-upload segment waiting for TX admission, plus per-poll
+/// backpressure flag. Normal/deferred/timeout SDO replies live in `SdoServer::reply_slot`.
 #[derive(Clone, Copy, Default)]
 struct PendingSdoTx {
-    frame: Option<(CanFrame, u64)>,
+    /// Refused block-upload segment awaiting retry (not stored in `reply_slot`).
+    block_frame: Option<(CanFrame, u64)>,
     refused_this_poll: bool,
 }
 
 impl PendingSdoTx {
-    fn begin_poll(&mut self, server: &mut SdoServer, cob: u16, now: u64) {
+    fn begin_poll(&mut self, server: &mut SdoServer, now: u64) {
         self.refused_this_poll = false;
         if self
-            .frame
+            .block_frame
             .is_some_and(|(_, since)| now.wrapping_sub(since) >= crate::sdo::server::SDO_TIMEOUT_US)
         {
-            self.frame = None;
+            self.block_frame = None;
             server.abort_transfer();
-        } else if let Some(abort) = server.check_timeout(now) {
-            self.queue(cob, abort, now);
+        } else {
+            let _ = server.check_timeout(now);
         }
     }
 
-    fn queue(&mut self, cob: u16, data: [u8; 8], now: u64) {
-        self.frame = CanFrame::new(cob, &data).map(|frame| (frame, now));
-    }
-
-    fn try_send(&mut self, transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
-        if self.refused_this_poll {
-            return;
-        }
-        if let Some((frame, _)) = self.frame {
-            match transport.transmit(&frame) {
-                Ok(_) => self.frame = None,
-                Err(_) => self.refused_this_poll = true,
-            }
-        }
-    }
-
-    fn service(
+    #[inline(never)]
+    fn flush_reply_slot(
         &mut self,
         server: &mut SdoServer,
         cob: u16,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         now: u64,
     ) {
-        self.try_send(transport);
+        if self.refused_this_poll {
+            return;
+        }
+        if let Some(bytes) = server.peek_reply().copied() {
+            if let Some(frame) = CanFrame::new(cob, &bytes) {
+                match transport.transmit(&frame) {
+                    Ok(_) => server.mark_reply_admitted(now),
+                    Err(_) => self.refused_this_poll = true,
+                }
+            }
+        }
+    }
+
+    fn try_send_block(&mut self, transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>) {
+        if self.refused_this_poll {
+            return;
+        }
+        if let Some((frame, _)) = self.block_frame {
+            match transport.transmit(&frame) {
+                Ok(_) => self.block_frame = None,
+                Err(_) => self.refused_this_poll = true,
+            }
+        }
+    }
+
+    fn service<H: SdoHost>(
+        &mut self,
+        server: &mut SdoServer,
+        host: &mut H,
+        cob: u16,
+        transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
+        now: u64,
+    ) {
+        self.flush_reply_slot(server, cob, transport, now);
+        self.try_send_block(transport);
         for _ in 0..127 {
-            if self.frame.is_some() {
+            if self.refused_this_poll || self.block_frame.is_some() || server.peek_reply().is_some()
+            {
                 break;
             }
-            let Some(data) = server.poll_block_upload(now) else {
+            let Some(data) = server.poll_block_upload_with_host(host, now) else {
                 break;
             };
-            self.queue(cob, data, now);
-            self.try_send(transport);
+            if let Some(frame) = CanFrame::new(cob, &data) {
+                if transport.transmit(&frame).is_err() {
+                    self.block_frame = Some((frame, now));
+                    self.refused_this_poll = true;
+                    break;
+                }
+            }
         }
+    }
+}
+
+/// Split-field SDO host adapter connecting `SdoServer` to `Node`'s OD, comm store,
+/// hooks, and version counter (RFC §7.1, §7.3, §7.4, §8).
+struct NodeSdoHost<
+    'a,
+    OD: ObjectDictionary,
+    H: NodeHooks<OD>,
+    const TPDO: usize,
+    const RPDO: usize,
+    const EVT_QUEUE: usize,
+> {
+    ch: SdoCh,
+    od: &'a mut OD,
+    comm: &'a mut OD::Comm,
+    emcy: &'a mut EmcyProducer,
+    sync_cfg: &'a mut ScalarSyncConfig,
+    hb: &'a mut HeartbeatProducer,
+    tpdo: &'a mut TpdoEngine<TPDO>,
+    rpdo: &'a mut RpdoEngine<RPDO>,
+    identity: LssIdentity,
+    node_id: NodeId,
+    nmt_state: NmtState,
+    od_version: &'a mut u32,
+    event_queue: &'a mut Deque<OdEvent, EVT_QUEUE>,
+    event_overflow_count: &'a mut u32,
+    hooks: &'a mut H,
+    disabled_tpdo_cob: Option<u16>,
+    sync_dirty: bool,
+    hb_dirty: bool,
+}
+
+impl<
+    OD: ObjectDictionary,
+    H: NodeHooks<OD>,
+    const TPDO: usize,
+    const RPDO: usize,
+    const EVT_QUEUE: usize,
+> NodeSdoHost<'_, OD, H, TPDO, RPDO, EVT_QUEUE>
+{
+    fn composed_ref(&self) -> ComposedOdRef<'_, OD> {
+        ComposedOdRef {
+            od: self.od,
+            comm: self.comm,
+            emcy: self.emcy,
+            sync: self.sync_cfg,
+            hb: self.hb,
+            identity: self.identity,
+            node_id: self.node_id,
+        }
+    }
+}
+
+impl<
+    OD: ObjectDictionary,
+    H: NodeHooks<OD>,
+    const TPDO: usize,
+    const RPDO: usize,
+    const EVT_QUEUE: usize,
+> SdoHost for NodeSdoHost<'_, OD, H, TPDO, RPDO, EVT_QUEUE>
+{
+    const SUPPORTS_SNAPSHOT: bool = OD::HAS_SNAPSHOT_UPLOADS;
+
+    fn on_read(
+        &mut self,
+        index: u16,
+        sub: u8,
+        offset: u32,
+        is_initiate: bool,
+        buf: &mut [u8],
+    ) -> SdoReadOutcome {
+        let view = self.composed_ref();
+        let Some(meta) = view.lookup(index, sub) else {
+            let has_index = view.lookup(index, 0).is_some();
+            return SdoReadOutcome::Abort(od_error_to_abort(has_index, OdError::NotFound));
+        };
+        if meta.access == AccessType::Wo {
+            return SdoReadOutcome::Abort(AbortCode::WriteOnlyObject.into());
+        }
+
+        // 1. Stack objects: resolved synchronously, never call hooks, never defer (RFC §5.3).
+        if is_stack_index(index) {
+            return match view.read_chunk(index, sub, offset, buf) {
+                Ok(chunk) => SdoReadOutcome::Chunk {
+                    chunk,
+                    check_version: false,
+                    snapshot: false,
+                    stack_inline: index != 0x1021,
+                },
+                Err(e) => {
+                    let has_index = view.lookup(index, 0).is_some();
+                    let code = if e == OdError::ValueTooLong {
+                        AbortCode::OutOfMemory.into()
+                    } else {
+                        od_error_to_abort(has_index, e)
+                    };
+                    SdoReadOutcome::Abort(code)
+                }
+            };
+        }
+
+        // 2. External objects (RFC §7.4): routed directly to hooks.external_read.
+        if OD::HAS_EXTERNAL_OBJECTS && self.od.is_external(index, sub) {
+            let obj = ObjectId::new(index, sub);
+            return match self.hooks.external_read(self.ch, obj, offset, buf) {
+                Ok(chunk) => SdoReadOutcome::Chunk {
+                    chunk,
+                    check_version: true,
+                    snapshot: false,
+                    stack_inline: false,
+                },
+                Err(abort) => SdoReadOutcome::Abort(abort),
+            };
+        }
+
+        // 3. Application objects: on_sdo_read (on initiate) -> od.read_chunk.
+        if is_initiate {
+            match self
+                .hooks
+                .on_sdo_read(self.od, self.ch, ObjectId::new(index, sub))
+            {
+                ReadDisposition::Serve => {}
+                ReadDisposition::Abort(abort) => return SdoReadOutcome::Abort(abort),
+                ReadDisposition::Defer => return SdoReadOutcome::Defer,
+            }
+        }
+        let policy = self.od.upload_policy(index, sub);
+        match self.od.read_chunk(index, sub, offset, buf) {
+            Ok(mut chunk) => {
+                let (check_version, snapshot) = match policy {
+                    UploadPolicy::Const => {
+                        chunk.version = 0;
+                        (false, false)
+                    }
+                    UploadPolicy::Versioned => {
+                        if chunk.version == 0 {
+                            chunk.version = *self.od_version;
+                        }
+                        (true, false)
+                    }
+                    UploadPolicy::Snapshot if OD::HAS_SNAPSHOT_UPLOADS => (false, true),
+                    UploadPolicy::Snapshot => (false, false),
+                };
+                SdoReadOutcome::Chunk {
+                    chunk,
+                    check_version,
+                    snapshot,
+                    stack_inline: false,
+                }
+            }
+            Err(e) => SdoReadOutcome::Abort(od_read_abort(self.od, index, e)),
+        }
+    }
+
+    fn on_write_begin(
+        &mut self,
+        index: u16,
+        sub: u8,
+        total: Option<u32>,
+    ) -> SdoWriteOutcome {
+        if is_pdo_config_index(index) && self.nmt_state == NmtState::Operational {
+            return SdoWriteOutcome::Abort(AbortCode::DataTransferDeviceState.into());
+        }
+        let view = self.composed_ref();
+        let Some(meta) = view.lookup(index, sub) else {
+            let has_index = view.lookup(index, 0).is_some();
+            return SdoWriteOutcome::Abort(od_error_to_abort(has_index, OdError::NotFound));
+        };
+        if matches!(meta.access, AccessType::Ro | AccessType::Const) {
+            return SdoWriteOutcome::Abort(AbortCode::ReadOnlyObject.into());
+        }
+        if let Some(len) = total {
+            let len = len as usize;
+            if let Some(expected) = meta.data_type.size() {
+                if len > expected {
+                    return SdoWriteOutcome::Abort(AbortCode::LengthTooHigh.into());
+                }
+                if len < expected {
+                    return SdoWriteOutcome::Abort(AbortCode::LengthTooLow.into());
+                }
+            } else if let Some(max) = meta.max_size {
+                if len > max as usize {
+                    return SdoWriteOutcome::Abort(AbortCode::LengthTooHigh.into());
+                }
+            }
+        }
+        SdoWriteOutcome::Ok
+    }
+
+    fn on_write_end(
+        &mut self,
+        index: u16,
+        sub: u8,
+        data: &[u8],
+        size_indicated: bool,
+        crc_ok: bool,
+    ) -> SdoWriteOutcome {
+        let data = if !size_indicated {
+            if let Some(expected) = self
+                .composed_ref()
+                .lookup(index, sub)
+                .and_then(|m| m.data_type.size())
+            {
+                &data[..expected.min(data.len())]
+            } else {
+                data
+            }
+        } else {
+            data
+        };
+
+        // 1. Stack objects: resolved synchronously through ComposedOdMut (never hooks/defer).
+        let outcome = if is_stack_index(index) {
+            let mut composed = ComposedOdMut {
+                od: self.od,
+                comm: self.comm,
+                emcy: self.emcy,
+                sync: self.sync_cfg,
+                hb: self.hb,
+                tpdo: self.tpdo,
+                rpdo: self.rpdo,
+                identity: self.identity,
+                node_id: self.node_id,
+                max_hb_monitors: MAX_HEARTBEAT_MONITORS,
+                mode: WriteMode::Sdo {
+                    nmt_state: self.nmt_state,
+                },
+                disabled_tpdo_cob: self.disabled_tpdo_cob,
+                sync_dirty: self.sync_dirty,
+                hb_dirty: self.hb_dirty,
+            };
+            let res = composed.write_entry(index, sub, data);
+            self.disabled_tpdo_cob = composed.disabled_tpdo_cob;
+            self.sync_dirty = composed.sync_dirty;
+            self.hb_dirty = composed.hb_dirty;
+            match res {
+                Ok(()) => SdoWriteOutcome::Ok,
+                Err(LocalWriteError::Abort(a)) => return SdoWriteOutcome::Abort(a),
+                Err(LocalWriteError::NotFound) => {
+                    let has_index = self.composed_ref().lookup(index, 0).is_some();
+                    return SdoWriteOutcome::Abort(od_error_to_abort(has_index, OdError::NotFound));
+                }
+                Err(LocalWriteError::ReadOnlyStackObject(_)) => {
+                    return SdoWriteOutcome::Abort(AbortCode::ReadOnlyObject.into());
+                }
+                Err(LocalWriteError::Od(e)) => {
+                    let has_index = self.composed_ref().lookup(index, 0).is_some();
+                    return SdoWriteOutcome::Abort(od_error_to_abort(has_index, e));
+                }
+            }
+        } else if OD::HAS_EXTERNAL_OBJECTS && self.od.is_external(index, sub) {
+            // 2. External objects (RFC §7.4): Begin -> Data -> End with single-abort guarantee.
+            let obj = ObjectId::new(index, sub);
+            if let Err(abort) = self
+                .hooks
+                .external_begin(self.ch, obj, Some(data.len() as u32))
+            {
+                return SdoWriteOutcome::Abort(abort);
+            }
+            if let Err(abort) = self.hooks.external_data(self.ch, obj, 0, data) {
+                self.hooks
+                    .external_abort(self.ch, obj, AbortReason::Rejected);
+                return SdoWriteOutcome::Abort(abort);
+            }
+            return match self.hooks.external_end(self.ch, obj, crc_ok) {
+                EndDisposition::Commit => SdoWriteOutcome::Ok,
+                EndDisposition::Abort(abort) => {
+                    self.hooks
+                        .external_abort(self.ch, obj, AbortReason::Rejected);
+                    SdoWriteOutcome::Abort(abort)
+                }
+                EndDisposition::Defer => SdoWriteOutcome::Defer {
+                    external_tx_open: true,
+                },
+            };
+        } else {
+            // 3. Application objects: validate_write -> on_sdo_write -> od.write (RFC §5.3).
+            if let Err(e) = self.od.validate_write(index, sub, data) {
+                return SdoWriteOutcome::Abort(od_write_abort(self.od, index, sub, data.len(), e));
+            }
+            let req = SdoWriteReq {
+                obj: ObjectId::new(index, sub),
+                data,
+            };
+            match self.hooks.on_sdo_write(self.od, self.ch, &req) {
+                WriteDisposition::Abort(abort) => return SdoWriteOutcome::Abort(abort),
+                WriteDisposition::Defer => {
+                    return SdoWriteOutcome::Defer {
+                        external_tx_open: false,
+                    };
+                }
+                WriteDisposition::Handled => return SdoWriteOutcome::Ok,
+                WriteDisposition::Commit => match self.od.write(index, sub, data) {
+                    Ok(()) => {
+                        *self.od_version = self.od_version.wrapping_add(1);
+                        SdoWriteOutcome::Ok
+                    }
+                    Err(e) => {
+                        return SdoWriteOutcome::Abort(od_write_abort(
+                            self.od,
+                            index,
+                            sub,
+                            data.len(),
+                            e,
+                        ));
+                    }
+                },
+            }
+        };
+
+        if self.event_queue.is_full() {
+            let _ = self.event_queue.pop_front();
+            *self.event_overflow_count = self.event_overflow_count.saturating_add(1);
+        }
+        let _ = self.event_queue.push_back(OdEvent {
+            index,
+            subindex: sub,
+            source: OdEventSource::Sdo,
+        });
+        outcome
+    }
+
+    fn on_external_abort(&mut self, obj: ObjectId, reason: AbortReason) {
+        self.hooks.external_abort(self.ch, obj, reason);
     }
 }
 
@@ -403,6 +764,7 @@ impl<
             auto_start: config.auto_start,
             pending_reset: Some(ResetCause::PowerOn),
             config_fault: None,
+            od_version: 0,
             event_queue: Deque::new(),
             event_overflow_count: 0,
             reset_event: None,
@@ -446,18 +808,26 @@ impl<
     }
 
     /// Read any object (application or stack-owned) through the composed OD view (RFC §6.2).
+    /// External objects (RFC §7.4) are SDO-only and refused here.
     pub fn read_local(&self, index: u16, subindex: u8, buf: &mut [u8]) -> Result<usize, OdError> {
+        if !is_stack_index(index) && self.od.is_external(index, subindex) {
+            return Err(OdError::Abort(SdoAbort::UNSUPPORTED_ACCESS));
+        }
         self.composed_ref().read(index, subindex, buf)
     }
 
     /// Write any application object (ignoring wire `ro`) or configurable stack object
     /// (enforcing the full SDO commissioning & COB-ID plan rules), RFC §6.2.
+    /// External objects (RFC §7.4) are SDO-only and refused here.
     pub fn write_local(
         &mut self,
         index: u16,
         subindex: u8,
         data: &[u8],
     ) -> Result<(), LocalWriteError> {
+        if !is_stack_index(index) && self.od.is_external(index, subindex) {
+            return Err(LocalWriteError::Abort(SdoAbort::UNSUPPORTED_ACCESS));
+        }
         let mode = WriteMode::Local {
             nmt_state: self.nmt.state(),
         };
@@ -485,6 +855,9 @@ impl<
             self.pending_sync_tpdo.retain(|f| f.raw_id() != cob);
         }
         if res.is_ok() {
+            if !is_stack_index(index) {
+                self.od_version = self.od_version.wrapping_add(1);
+            }
             if sync_dirty {
                 apply_sync_scalars(
                     &self.sync_cfg,
@@ -583,6 +956,130 @@ impl<
             node: self,
             snapshot,
         }
+    }
+
+    /// Mutable access to the application OD without TPDO snapshotting (RFC §5.1, §7.3).
+    /// Bumps the OD version counter so active `Versioned` uploads detect concurrent mutations.
+    pub fn od_mut_untracked(&mut self) -> &mut OD {
+        self.od_version = self.od_version.wrapping_add(1);
+        &mut self.od
+    }
+
+    // ---- Deferred SDO handles (RFC §8.2) ----
+
+    fn sdo_server_ref(&self, ch: SdoCh) -> Option<&SdoServer> {
+        if ch.0 == 0 {
+            Some(&self.sdo_server)
+        } else {
+            self.extra_sdo.get((ch.0 - 1) as usize)
+        }
+    }
+
+    fn sdo_server_mut(&mut self, ch: SdoCh) -> Option<&mut SdoServer> {
+        if ch.0 == 0 {
+            Some(&mut self.sdo_server)
+        } else {
+            self.extra_sdo.get_mut((ch.0 - 1) as usize)
+        }
+    }
+
+    /// Claim and extract an `Unclaimed` deferred SDO operation on channel `ch` (RFC §8.2).
+    pub fn take_deferred(&mut self, ch: SdoCh) -> Option<ClaimedSdo> {
+        self.sdo_server_mut(ch)?.take_deferred(ch)
+    }
+
+    /// Borrow the buffered download bytes for a claimed deferred write (RFC §8.2).
+    pub fn claimed_data(&self, claimed: &ClaimedSdo) -> Result<&[u8], Stale> {
+        self.sdo_server_ref(claimed.ch)
+            .ok_or(Stale)?
+            .claimed_data(claimed)
+    }
+
+    /// True if `claimed` has been cancelled (`Draining`) or invalidated by reset (RFC §8.2).
+    pub fn is_cancelled(&self, claimed: &ClaimedSdo) -> bool {
+        self.sdo_server_ref(claimed.ch)
+            .map(|s| s.is_cancelled(claimed))
+            .unwrap_or(true)
+    }
+
+    /// Complete a claimed deferred SDO operation (RFC §8.2, §8.3).
+    ///
+    /// For deferred uploads (`Ok(())`), the server reads the current object value from
+    /// the OD (recording `od_version` at completion time) and stages the initiate reply.
+    pub fn complete_sdo(
+        &mut self,
+        claimed: ClaimedSdo,
+        result: Result<(), SdoAbort>,
+    ) -> Result<(), Stale> {
+        let ch = claimed.ch;
+        let od = &self.od;
+        let od_version = self.od_version;
+        let server = if ch.0 == 0 {
+            &mut self.sdo_server
+        } else {
+            self.extra_sdo.get_mut((ch.0 - 1) as usize).ok_or(Stale)?
+        };
+        server.complete_deferred(claimed, result, 0, |index, sub, buf| {
+            let Some(meta) = od.lookup(index, sub) else {
+                return SdoReadOutcome::Abort(od_read_abort(od, index, OdError::NotFound));
+            };
+            if meta.access == AccessType::Wo {
+                return SdoReadOutcome::Abort(AbortCode::WriteOnlyObject.into());
+            }
+            let policy = od.upload_policy(index, sub);
+            match od.read_chunk(index, sub, 0, buf) {
+                Ok(mut chunk) => {
+                    let (check_version, snapshot) = match policy {
+                        UploadPolicy::Const => {
+                            chunk.version = 0;
+                            (false, false)
+                        }
+                        UploadPolicy::Versioned => {
+                            if chunk.version == 0 {
+                                chunk.version = od_version;
+                            }
+                            (true, false)
+                        }
+                        UploadPolicy::Snapshot if OD::HAS_SNAPSHOT_UPLOADS => (false, true),
+                    UploadPolicy::Snapshot => (false, false),
+                    };
+                    SdoReadOutcome::Chunk {
+                        chunk,
+                        check_version,
+                        snapshot,
+                        stack_inline: false,
+                    }
+                }
+                Err(e) => SdoReadOutcome::Abort(od_read_abort(od, index, e)),
+            }
+        })
+    }
+
+    /// Release a claimed deferred SDO operation without completing it (aborts `0x0800_0020`, RFC §8.2).
+    pub fn release(&mut self, claimed: ClaimedSdo) -> Result<(), Stale> {
+        let ch = claimed.ch;
+        self.sdo_server_mut(ch)
+            .ok_or(Stale)?
+            .release_deferred(claimed)
+    }
+
+    /// Current orthogonal operation state of SDO channel `ch` (RFC §8.3).
+    pub fn sdo_op_state(&self, ch: SdoCh) -> Option<SdoOpState> {
+        Some(self.sdo_server_ref(ch)?.op_state())
+    }
+
+    /// Take and clear the sticky `retried` flag on SDO channel `ch` (RFC §8.3).
+    pub fn take_sdo_retried(&mut self, ch: SdoCh) -> bool {
+        self.sdo_server_mut(ch)
+            .map(|s| s.take_sticky_retried())
+            .unwrap_or(false)
+    }
+
+    /// Take and clear the sticky `cancelled` flag on SDO channel `ch` (RFC §8.2, §8.3).
+    pub fn take_sdo_cancelled(&mut self, ch: SdoCh) -> bool {
+        self.sdo_server_mut(ch)
+            .map(|s| s.take_sticky_cancelled())
+            .unwrap_or(false)
     }
 
     pub fn tpdo_engine(&self) -> &TpdoEngine<TPDO> {
@@ -748,6 +1245,7 @@ impl<
         });
     }
 
+    #[inline(never)]
     fn apply_reset(&mut self, cause: ResetCause, hooks: &mut impl NodeHooks<OD>) {
         if cause != ResetCause::PowerOn {
             self.reset_event = Some(match cause {
@@ -759,8 +1257,8 @@ impl<
         self.booted = false;
         self.config_fault = None;
 
-        // 1. Abort all SDO channels and clear pending slots.
-        self.abort_all_sdo_transfers();
+        // 1. Reset all SDO channels, bumping generations and delivering external_abort(Reset).
+        self.reset_all_sdo_channels(hooks);
 
         // 2. Reset runtime state.
         self.tpdo.reset_communication_state();
@@ -902,12 +1400,13 @@ impl<
             }
         }
 
+        // Deliver any queued external aborts from hook-free complete_sdo(Err) / release (§7.4).
+        self.flush_pending_external_aborts(hooks);
+
         // Expire stale SDO work before accepting requests.
-        self.sdo_tx
-            .begin_poll(&mut self.sdo_server, CobId::sdo_tx(self.node_id).raw(), now);
+        self.sdo_tx.begin_poll(&mut self.sdo_server, now);
         for i in 0..SDO {
-            let tx_cob = self.extra_sdo_tx(i);
-            self.extra_sdo_pending_tx[i].begin_poll(&mut self.extra_sdo[i], tx_cob, now);
+            self.extra_sdo_pending_tx[i].begin_poll(&mut self.extra_sdo[i], now);
         }
 
         // Drain incoming frames
@@ -928,16 +1427,10 @@ impl<
             return;
         }
 
-        // Service SDO TX slots
-        self.sdo_tx.service(
-            &mut self.sdo_server,
-            CobId::sdo_tx(self.node_id).raw(),
-            transport,
-            now,
-        );
+        // Service SDO TX slots (deferred completions, timeout aborts, streaming block uploads)
+        self.service_sdo_channel(SdoServerSel::Default, transport, now, hooks);
         for i in 0..SDO {
-            let tx_cob = self.extra_sdo_tx(i);
-            self.extra_sdo_pending_tx[i].service(&mut self.extra_sdo[i], tx_cob, transport, now);
+            self.service_sdo_channel(SdoServerSel::Extra(i), transport, now, hooks);
         }
 
         // SYNC production
@@ -945,7 +1438,7 @@ impl<
             if let Some(sync_frame) = self.sync_producer.poll(now) {
                 if transport.transmit(&sync_frame).is_ok() {
                     self.sync_producer.confirm_sent(now);
-                    self.handle_sync(transport, now);
+                    self.handle_sync(transport, now, hooks);
                 }
             }
         }
@@ -1036,6 +1529,19 @@ impl<
         }
     }
 
+    #[inline(never)]
+    fn handle_lss_frame(
+        &mut self,
+        frame: &CanFrame,
+        transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
+    ) {
+        if let Some(resp) = self.lss.process_with_validator(frame, |candidate| {
+            validate_lss_candidate_node_id::<OD>(candidate, MAX_HEARTBEAT_MONITORS)
+        }) {
+            let _ = transport.transmit(&resp);
+        }
+    }
+
     fn dispatch_faulted_frame(
         &mut self,
         frame: &CanFrame,
@@ -1043,11 +1549,7 @@ impl<
         hooks: &mut impl NodeHooks<OD>,
     ) {
         if frame.raw_id() == crate::lss::LSS_REQUEST_COB {
-            if let Some(resp) = self.lss.process_with_validator(frame, |candidate| {
-                validate_lss_candidate_node_id::<OD>(candidate, MAX_HEARTBEAT_MONITORS)
-            }) {
-                let _ = transport.transmit(&resp);
-            }
+            self.handle_lss_frame(frame, transport);
             return;
         }
         if frame.raw_id() == CobId::nmt().raw() && frame.raw_dlc() == 2 {
@@ -1072,24 +1574,96 @@ impl<
         }
     }
 
-    /// Abort any in-progress transfer on every SDO server (default + extra).
-    /// Used on NMT reset and external resync so a stale transfer on one channel
-    /// cannot outlive a reset.
-    fn abort_all_sdo_transfers(&mut self) {
-        self.sdo_server.abort_transfer();
+    fn flush_pending_external_aborts(&mut self, hooks: &mut impl NodeHooks<OD>) {
+        if let Some((obj, reason)) = self.sdo_server.take_pending_external_abort() {
+            hooks.external_abort(SdoCh(0), obj, reason);
+        }
+        for i in 0..SDO {
+            if let Some((obj, reason)) = self.extra_sdo[i].take_pending_external_abort() {
+                hooks.external_abort(SdoCh((i + 1) as u8), obj, reason);
+            }
+        }
+    }
+
+    fn reset_all_sdo_channels(&mut self, hooks: &mut impl NodeHooks<OD>) {
+        self.sdo_server
+            .on_reset(|obj, reason| hooks.external_abort(SdoCh(0), obj, reason));
         self.sdo_tx = PendingSdoTx::default();
         for i in 0..SDO {
-            self.extra_sdo[i].abort_transfer();
+            let ch = SdoCh((i + 1) as u8);
+            self.extra_sdo[i].on_reset(|obj, reason| hooks.external_abort(ch, obj, reason));
             self.extra_sdo_pending_tx[i] = PendingSdoTx::default();
         }
     }
 
+    fn stop_all_sdo_channels(&mut self, hooks: &mut impl NodeHooks<OD>) {
+        self.sdo_server
+            .on_nmt_stop(|obj, reason| hooks.external_abort(SdoCh(0), obj, reason));
+        self.sdo_tx = PendingSdoTx::default();
+        for i in 0..SDO {
+            let ch = SdoCh((i + 1) as u8);
+            self.extra_sdo[i].on_nmt_stop(|obj, reason| hooks.external_abort(ch, obj, reason));
+            self.extra_sdo_pending_tx[i] = PendingSdoTx::default();
+        }
+    }
+
+    fn service_sdo_channel(
+        &mut self,
+        sel: SdoServerSel,
+        transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
+        now: u64,
+        hooks: &mut impl NodeHooks<OD>,
+    ) {
+        let (ch, resp_cob) = match sel {
+            SdoServerSel::Default => (SdoCh(0), CobId::sdo_tx(self.node_id).raw()),
+            SdoServerSel::Extra(i) => (SdoCh((i + 1) as u8), self.extra_sdo_tx(i)),
+        };
+        let mut host = NodeSdoHost {
+            ch,
+            od: &mut self.od,
+            comm: &mut self.comm,
+            emcy: &mut self.emcy,
+            sync_cfg: &mut self.sync_cfg,
+            hb: &mut self.heartbeat,
+            tpdo: &mut self.tpdo,
+            rpdo: &mut self.rpdo,
+            identity: self.lss.identity(),
+            node_id: self.node_id,
+            nmt_state: self.nmt.state(),
+            od_version: &mut self.od_version,
+            event_queue: &mut self.event_queue,
+            event_overflow_count: &mut self.event_overflow_count,
+            hooks,
+            disabled_tpdo_cob: None,
+            sync_dirty: false,
+            hb_dirty: false,
+        };
+        match sel {
+            SdoServerSel::Default => self.sdo_tx.service(
+                &mut self.sdo_server,
+                &mut host,
+                resp_cob,
+                transport,
+                now,
+            ),
+            SdoServerSel::Extra(i) => self.extra_sdo_pending_tx[i].service(
+                &mut self.extra_sdo[i],
+                &mut host,
+                resp_cob,
+                transport,
+                now,
+            ),
+        }
+    }
+
+    #[inline(never)]
     fn handle_sdo_request(
         &mut self,
         sel: SdoServerSel,
         frame: &CanFrame,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         now: u64,
+        hooks: &mut impl NodeHooks<OD>,
     ) {
         if !matches!(
             self.nmt.state(),
@@ -1099,83 +1673,80 @@ impl<
             return;
         }
         let req: [u8; 8] = frame.data().try_into().unwrap();
-        let pending = match sel {
-            SdoServerSel::Default => &mut self.sdo_tx,
-            SdoServerSel::Extra(i) => &mut self.extra_sdo_pending_tx[i],
+        let (ch, resp_cob) = match sel {
+            SdoServerSel::Default => (SdoCh(0), CobId::sdo_tx(self.node_id).raw()),
+            SdoServerSel::Extra(i) => (SdoCh((i + 1) as u8), self.extra_sdo_tx(i)),
         };
-        if req[0] == 0x80 {
-            pending.frame = None;
-        } else if pending.frame.is_some() {
-            return;
+
+        // Any abort or fresh initiate discards a pending refused block-upload segment.
+        let ccs = req[0] >> 5;
+        let is_initiate_or_abort = req[0] == 0x80
+            || matches!(ccs, 1 | 2)
+            || (ccs == 6 && (req[0] & 0x01) == 0)
+            || (ccs == 5 && (req[0] & 0x03) == 0);
+        if is_initiate_or_abort {
+            match sel {
+                SdoServerSel::Default => self.sdo_tx.block_frame = None,
+                SdoServerSel::Extra(i) => self.extra_sdo_pending_tx[i].block_frame = None,
+            }
         }
-        let mut resp = [0u8; 8];
+
         let state = self.nmt.state();
-        let was_full = self.event_queue.is_full();
-
-        let ctx = SdoContext {
-            nmt_state: state,
-            now_us: now,
-            heartbeat_consumer_count: 0,
-            cob_ids: SdoCobIds::default(),
-            reserved_cob_ids: ReservedCobIds::default(),
-            sync_cob_id: 0,
-        };
-
-        let mut composed = ComposedOdMut {
+        let mut host = NodeSdoHost {
+            ch,
             od: &mut self.od,
             comm: &mut self.comm,
             emcy: &mut self.emcy,
-            sync: &mut self.sync_cfg,
+            sync_cfg: &mut self.sync_cfg,
             hb: &mut self.heartbeat,
             tpdo: &mut self.tpdo,
             rpdo: &mut self.rpdo,
             identity: self.lss.identity(),
             node_id: self.node_id,
-            max_hb_monitors: MAX_HEARTBEAT_MONITORS,
-            mode: WriteMode::Sdo { nmt_state: state },
+            nmt_state: state,
+            od_version: &mut self.od_version,
+            event_queue: &mut self.event_queue,
+            event_overflow_count: &mut self.event_overflow_count,
+            hooks,
             disabled_tpdo_cob: None,
             sync_dirty: false,
             hb_dirty: false,
         };
 
-        let ok = match sel {
-            SdoServerSel::Default => self
-                .sdo_server
-                .process_with_context(&req, &mut composed, &mut resp, &mut self.event_queue, ctx)
-                .is_ok(),
-            SdoServerSel::Extra(i) => self.extra_sdo[i]
-                .process_with_context(&req, &mut composed, &mut resp, &mut self.event_queue, ctx)
-                .is_ok(),
+        let _ = match sel {
+            SdoServerSel::Default => self.sdo_server.process_frame(&req, &mut host, now),
+            SdoServerSel::Extra(i) => self.extra_sdo[i].process_frame(&req, &mut host, now),
         };
 
-        let disabled_cob = composed.disabled_tpdo_cob;
-        let sync_dirty = composed.sync_dirty;
-        let hb_dirty = composed.hb_dirty;
+        let disabled_cob = host.disabled_tpdo_cob;
+        let sync_dirty = host.sync_dirty;
+        let hb_dirty = host.hb_dirty;
 
         if let Some(cob) = disabled_cob {
             self.pending_sync_tpdo.retain(|f| f.raw_id() != cob);
         }
 
-        if ok {
-            let resp_cob = match sel {
-                SdoServerSel::Default => CobId::sdo_tx(self.node_id).raw(),
-                SdoServerSel::Extra(i) => self.extra_sdo_tx(i),
-            };
-            let pending = match sel {
-                SdoServerSel::Default => &mut self.sdo_tx,
-                SdoServerSel::Extra(i) => &mut self.extra_sdo_pending_tx[i],
-            };
-            pending.queue(resp_cob, resp, now);
-            pending.try_send(transport);
+        match sel {
+            SdoServerSel::Default => {
+                if !self.sdo_server.is_block_upload_active() {
+                    self.sdo_tx.block_frame = None;
+                }
+                self.sdo_tx
+                    .flush_reply_slot(&mut self.sdo_server, resp_cob, transport, now);
+            }
+            SdoServerSel::Extra(i) => {
+                if !self.extra_sdo[i].is_block_upload_active() {
+                    self.extra_sdo_pending_tx[i].block_frame = None;
+                }
+                self.extra_sdo_pending_tx[i].flush_reply_slot(
+                    &mut self.extra_sdo[i],
+                    resp_cob,
+                    transport,
+                    now,
+                );
+            }
         }
 
-        let committed = match sel {
-            SdoServerSel::Default => self.sdo_server.take_committed_write(),
-            SdoServerSel::Extra(i) => self.extra_sdo[i].take_committed_write(),
-        };
-        if was_full && committed.is_some() {
-            self.event_overflow_count = self.event_overflow_count.saturating_add(1);
-        }
         if sync_dirty {
             apply_sync_scalars(
                 &self.sync_cfg,
@@ -1219,10 +1790,12 @@ impl<
         }
     }
 
+    #[inline(never)]
     fn handle_sync(
         &mut self,
         transport: &mut impl embedded_can::nb::Can<Frame = CanFrame>,
         now: u64,
+        hooks: &mut impl NodeHooks<OD>,
     ) {
         if self.nmt.state() != NmtState::Operational {
             return;
@@ -1232,9 +1805,12 @@ impl<
         self.sync_window.open(now);
         self.sync_tpdo_last_attempt_us = Some(now);
 
-        let dropped = self
-            .rpdo
-            .on_sync(&self.comm, &mut self.od, &mut self.event_queue);
+        let (dropped, any_written) =
+            self.rpdo
+                .on_sync_with_hooks(&self.comm, &mut self.od, &mut self.event_queue, hooks);
+        if any_written {
+            self.od_version = self.od_version.wrapping_add(1);
+        }
         self.event_overflow_count = self.event_overflow_count.saturating_add(dropped);
 
         let view = ComposedOdRef {
@@ -1258,16 +1834,25 @@ impl<
         }
     }
 
-    fn process_rpdo_frame(&mut self, frame: &CanFrame, now: u64) {
+    fn process_rpdo_frame(
+        &mut self,
+        frame: &CanFrame,
+        now: u64,
+        hooks: &mut impl NodeHooks<OD>,
+    ) {
         if self.nmt.state() == NmtState::Operational {
-            let (_, dropped) = self.rpdo.process_with_drop_count(
+            let (_, dropped, any_written) = self.rpdo.on_frame_with_hooks(
                 &self.comm,
                 self.node_id,
                 frame,
+                now,
                 &mut self.od,
                 &mut self.event_queue,
-                now,
+                hooks,
             );
+            if any_written {
+                self.od_version = self.od_version.wrapping_add(1);
+            }
             self.event_overflow_count = self.event_overflow_count.saturating_add(dropped);
         }
     }
@@ -1281,14 +1866,14 @@ impl<
     ) {
         for i in 0..SDO {
             if self.extra_sdo_rx(i) == frame.raw_id() {
-                self.handle_sdo_request(SdoServerSel::Extra(i), frame, transport, now);
+                self.handle_sdo_request(SdoServerSel::Extra(i), frame, transport, now, hooks);
                 return;
             }
         }
 
         if self.sync.cob_id() == Some(frame.raw_id()) {
             if self.sync.process(frame).is_some() {
-                self.handle_sync(transport, now);
+                self.handle_sync(transport, now, hooks);
             }
             return;
         }
@@ -1310,7 +1895,7 @@ impl<
                         {
                             self.leave_operational();
                             if self.nmt.state() == NmtState::Stopped {
-                                self.abort_all_sdo_transfers();
+                                self.stop_all_sdo_channels(hooks);
                             }
                         }
                         _ => {}
@@ -1321,16 +1906,12 @@ impl<
         }
 
         if frame.raw_id() == CobId::sdo_rx(self.node_id).raw() {
-            self.handle_sdo_request(SdoServerSel::Default, frame, transport, now);
+            self.handle_sdo_request(SdoServerSel::Default, frame, transport, now, hooks);
             return;
         }
 
         if frame.raw_id() == crate::lss::LSS_REQUEST_COB {
-            if let Some(resp) = self.lss.process_with_validator(frame, |candidate| {
-                validate_lss_candidate_node_id::<OD>(candidate, MAX_HEARTBEAT_MONITORS)
-            }) {
-                let _ = transport.transmit(&resp);
-            }
+            self.handle_lss_frame(frame, transport);
             return;
         }
 
@@ -1356,7 +1937,7 @@ impl<
             return;
         }
 
-        self.process_rpdo_frame(frame, now);
+        self.process_rpdo_frame(frame, now, hooks);
     }
 }
 
@@ -1409,6 +1990,7 @@ impl<
 > Drop for OdGuard<'_, OD, TPDO, RPDO, SDO, EVT_QUEUE>
 {
     fn drop(&mut self) {
+        self.node.od_version = self.node.od_version.wrapping_add(1);
         let node_id = self.node.node_id;
         for (slot, previous) in self.snapshot.iter().enumerate() {
             let current = {

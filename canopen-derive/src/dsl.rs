@@ -79,15 +79,27 @@ pub struct SubEntry {
     pub var: VarDef,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadPolicySpec {
+    Default,
+    Const,
+    Versioned,
+    Snapshot,
+}
+
 #[derive(Debug, Clone)]
 pub struct VarDef {
     pub type_name: Ident,
     /// Capacity for variable-length types (e.g. visible_string<32>).
-    /// Required in no_alloc mode, optional with alloc.
+    /// Required in no_alloc mode, optional with alloc or `external`.
     pub capacity: Option<usize>,
     pub default_value: Option<syn::Expr>,
     pub access: AccessKind,
     pub pdo_mappable: bool,
+    /// External object (RFC §7.4): no OD storage, routed to `NodeHooks::external_*`.
+    pub external: bool,
+    /// Upload torn-read policy (RFC §7.3).
+    pub upload_policy: UploadPolicySpec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -935,18 +947,42 @@ fn parse_var_def(input: ParseStream) -> Result<VarDef> {
         }
     };
 
-    // Optional: pdo flag
-    let pdo_mappable = if input.peek(Token![,]) {
+    // Optional flags: pdo, external, snapshot, versioned, const
+    let mut pdo_mappable = false;
+    let mut external = false;
+    let mut upload_policy = UploadPolicySpec::Default;
+    while input.peek(Token![,]) {
         input.parse::<Token![,]>()?;
-        let flag: Ident = input.parse()?;
-        if flag == "pdo" {
-            true
-        } else {
-            return Err(syn::Error::new(flag.span(), "expected `pdo`"));
+        let flag: Ident = input.call(syn::ext::IdentExt::parse_any)?;
+        match flag.to_string().as_str() {
+            "pdo" => pdo_mappable = true,
+            "external" => external = true,
+            "snapshot" => upload_policy = UploadPolicySpec::Snapshot,
+            "versioned" => upload_policy = UploadPolicySpec::Versioned,
+            "const" => upload_policy = UploadPolicySpec::Const,
+            other => {
+                return Err(syn::Error::new(
+                    flag.span(),
+                    format!(
+                        "unknown entry flag `{other}`, expected `pdo`, `external`, `snapshot`, `versioned`, or `const`"
+                    ),
+                ));
+            }
         }
-    } else {
-        false
-    };
+    }
+
+    if external && pdo_mappable {
+        return Err(syn::Error::new(
+            type_name.span(),
+            "external objects cannot be PDO-mappable (RFC §6.5, §7.4)",
+        ));
+    }
+    if external && default_value.is_some() {
+        return Err(syn::Error::new(
+            type_name.span(),
+            "external objects have no OD storage and cannot specify a default value (RFC §7.4)",
+        ));
+    }
 
     Ok(VarDef {
         type_name,
@@ -954,6 +990,8 @@ fn parse_var_def(input: ParseStream) -> Result<VarDef> {
         default_value,
         access,
         pdo_mappable,
+        external,
+        upload_policy,
     })
 }
 

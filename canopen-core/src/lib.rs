@@ -40,11 +40,15 @@ pub use comm::{
     IdentityDefault, MappingKindDefault, MappingView, PdoComm, PdoDefault, PdoDir,
     SdoServerParams, DEFAULT_MUTABLE_PDO_MAPPINGS,
 };
+pub use composed::{CobIdOwner, CobIdPlan};
 pub use datatypes::DataType;
 pub use emcy::{build_emcy_frame, error_register, EmcyErrorCode, EmcyMessage, EmcyProducer};
 pub use events::CanOpenEvent;
 pub use heartbeat::{HeartbeatEvent, HeartbeatMonitor, HeartbeatMonitorState, HeartbeatProducer};
-pub use hooks::{LocalWriteError, NodeHooks, ResetCause, ResetCtx, ResetError};
+pub use hooks::{
+    AbortReason, EndDisposition, LocalWriteError, NodeHooks, ObjectId, ReadDisposition, ResetCause,
+    ResetCtx, ResetError, RpdoDisposition, RpdoFieldReq, SdoCh, SdoWriteReq, WriteDisposition,
+};
 pub use lss::{LssEvent, LssIdentity, LssMode, LssSlave};
 pub use nmt::{NmtCommand, NmtHandler, NmtSession, NmtState, NmtTransition};
 #[cfg(feature = "embassy")]
@@ -53,8 +57,11 @@ pub use node::{Node, NodeConfig, ResetType};
 #[cfg(feature = "embassy")]
 pub use od::OdEventSignal;
 pub use od::{
-    AccessType, ObjectDictionary, ObjectType, OdChanges, OdEntryMeta, OdError, OdEvent,
-    OdEventSource,
+    AccessType, Chunk, ObjectDictionary, ObjectType, OdChanges, OdEntryMeta, OdError, OdEvent,
+    OdEventSource, UploadPolicy,
+};
+pub use sdo::{
+    ClaimedSdo, DeferredKind, DeferredReq, SdoAccess, SdoOpState, Stale,
 };
 pub use pdo::engine::{
     sync_cyclic, PdoNumber, TransmissionType, EVENT_DRIVEN, EVENT_DRIVEN_MANUFACTURER,
